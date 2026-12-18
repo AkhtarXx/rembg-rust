@@ -948,8 +948,10 @@ Rust implementation keeps the observable contracts of the Python tool:
   `remove_to_png` produce PNG bytes.
 - **Matting.** Closed-form alpha matting, multilevel foreground estimation,
   mask post-processing, ViTMatte refinement, and SAM prompting are implemented
-  natively in Rust without NumPy, SciPy, pymatting, or Pillow. Pixel-level
-  results may differ slightly from the Python implementation.
+  natively in Rust without NumPy, SciPy, pymatting, or Pillow. Resampling and
+  luma conversion match Pillow's fixed-point math; measured `u2netp` parity is
+  within 1/255 per channel (JPEG decoder differences), while other models and
+  execution providers may still differ slightly.
 - **FP16 conversion.** `birefnet-general-fp16` converts the float32 model to
   float16 on first use with the pure-Rust ONNX converter, so the Python
   `onnx`/`onnxconverter-common` extras are not needed.
