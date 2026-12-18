@@ -11,28 +11,172 @@ pub enum ErodeStructure {
     Square(usize),
 }
 
-/// Build the `(dy, dx)` offsets of an erosion footprint relative to its origin.
-///
-/// `SciPy` places the origin of an `n x n` structure at index `n / 2`, so an
-/// even-sized square spans offsets `-(n / 2)..=n - 1 - (n / 2)`.
-fn erosion_offsets(structure: ErodeStructure) -> Vec<(isize, isize)> {
-    match structure {
-        ErodeStructure::Cross => vec![(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)],
-        ErodeStructure::Square(size) => {
-            let origin = (size / 2) as isize;
-            let mut offsets = Vec::with_capacity(size * size);
-            for sy in 0..size {
-                for sx in 0..size {
-                    offsets.push((sy as isize - origin, sx as isize - origin));
-                }
-            }
-            offsets
-        }
-    }
-}
+const CROSS_OFFSETS: [(isize, isize); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
 
 fn gray_from_buffer(width: u32, height: u32, buffer: Vec<u8>) -> GrayImage {
     GrayImage::from_raw(width, height, buffer).unwrap_or_else(|| GrayImage::new(width, height))
+}
+
+/// Write `true_value` into `destination` for every pixel where `source`
+/// (interpreted through `is_foreground`) survives erosion under `structure`.
+///
+/// Pixels that do not survive erosion are left untouched so callers can build
+/// layered outputs such as trimaps without allocating intermediate masks.
+/// `SciPy` places the origin of an `n x n` square structure at index `n / 2`,
+/// so an even-sized square spans offsets `-(n / 2)..=n - 1 - (n / 2)`.
+fn erode_with_predicate<F>(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    structure: ErodeStructure,
+    border_value: bool,
+    is_foreground: F,
+    destination: &mut [u8],
+    true_value: u8,
+) where
+    F: Fn(u8) -> bool,
+{
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    match structure {
+        ErodeStructure::Cross => {
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let idx = row + x;
+                    if !is_foreground(source[idx]) {
+                        continue;
+                    }
+                    let up = if y == 0 {
+                        border_value
+                    } else {
+                        is_foreground(source[idx - width])
+                    };
+                    if !up {
+                        continue;
+                    }
+                    let down = if y + 1 == height {
+                        border_value
+                    } else {
+                        is_foreground(source[idx + width])
+                    };
+                    if !down {
+                        continue;
+                    }
+                    let left = if x == 0 {
+                        border_value
+                    } else {
+                        is_foreground(source[idx - 1])
+                    };
+                    if !left {
+                        continue;
+                    }
+                    let right = if x + 1 == width {
+                        border_value
+                    } else {
+                        is_foreground(source[idx + 1])
+                    };
+                    if right {
+                        destination[idx] = true_value;
+                    }
+                }
+            }
+        }
+        ErodeStructure::Square(size) => {
+            if size == 0 {
+                // An empty footprint is the identity (every position survives).
+                destination.fill(true_value);
+                return;
+            }
+
+            // Use i128 so even absurd structure sizes cannot overflow signed
+            // coordinate arithmetic or allocate `size * size` offsets.
+            let half = (size / 2) as i128;
+            let lo = -half;
+            let hi = size as i128 - 1 - half;
+            let width_i = width as i128;
+            let height_i = height as i128;
+
+            // Horizontal pass: a separable square footprint reduces to two
+            // one-dimensional window erosions. `horizontal` is 1 where the
+            // horizontal part of the footprint is entirely foreground.
+            let mut horizontal = vec![0u8; width * height];
+            let mut prefix = vec![0usize; width + 1];
+            for y in 0..height {
+                let row = y * width;
+                prefix[0] = 0;
+                for x in 0..width {
+                    prefix[x + 1] = prefix[x] + usize::from(!is_foreground(source[row + x]));
+                }
+                for x in 0..width {
+                    let start = x as i128 + lo;
+                    let end = x as i128 + hi;
+                    let all_foreground = if border_value {
+                        let clipped_start = start.max(0);
+                        let clipped_end = end.min(width_i - 1);
+                        if clipped_start > clipped_end {
+                            true
+                        } else {
+                            let s = clipped_start as usize;
+                            let e = clipped_end as usize;
+                            prefix[e + 1] == prefix[s]
+                        }
+                    } else if start < 0 || end >= width_i {
+                        false
+                    } else {
+                        let s = start as usize;
+                        let e = end as usize;
+                        prefix[e + 1] == prefix[s]
+                    };
+                    horizontal[row + x] = u8::from(all_foreground);
+                }
+            }
+
+            // Vertical pass with sliding counts of failed horizontal windows.
+            let mut failed_counts = vec![0usize; width];
+            let mut prev_start = lo.max(0) as usize;
+            let mut prev_end = hi.min(height_i - 1) as usize;
+            for y in prev_start..=prev_end {
+                let row = y * width;
+                for (x, count) in failed_counts.iter_mut().enumerate() {
+                    *count += usize::from(horizontal[row + x] == 0);
+                }
+            }
+
+            for y in 0..height {
+                let start = y as i128 + lo;
+                let end = y as i128 + hi;
+                let clipped_start = start.max(0) as usize;
+                let clipped_end = end.min(height_i - 1) as usize;
+                while prev_start < clipped_start {
+                    let row = prev_start * width;
+                    for (x, count) in failed_counts.iter_mut().enumerate() {
+                        *count -= usize::from(horizontal[row + x] == 0);
+                    }
+                    prev_start += 1;
+                }
+                while prev_end < clipped_end {
+                    prev_end += 1;
+                    let row = prev_end * width;
+                    for (x, count) in failed_counts.iter_mut().enumerate() {
+                        *count += usize::from(horizontal[row + x] == 0);
+                    }
+                }
+
+                let in_bounds = start >= 0 && end < height_i;
+                let row = y * width;
+                if border_value || in_bounds {
+                    for (x, &count) in failed_counts.iter().enumerate() {
+                        if count == 0 {
+                            destination[row + x] = true_value;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Binary erosion of a mask. Foreground is `true` where the pixel is non-zero.
@@ -47,38 +191,22 @@ pub fn binary_erosion(
     let (width, height) = mask.dimensions();
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let offsets = erosion_offsets(structure);
-    let source = mask.as_raw();
     let mut output = vec![0u8; width_usize * height_usize];
 
     if width_usize == 0 || height_usize == 0 {
         return gray_from_buffer(width, height, output);
     }
 
-    let width_i = width as isize;
-    let height_i = height as isize;
-
-    for y in 0..height_usize {
-        for x in 0..width_usize {
-            let mut keep = true;
-            for &(dy, dx) in &offsets {
-                let ny = y as isize + dy;
-                let nx = x as isize + dx;
-                let foreground = if ny >= 0 && ny < height_i && nx >= 0 && nx < width_i {
-                    source[ny as usize * width_usize + nx as usize] != 0
-                } else {
-                    border_value
-                };
-                if !foreground {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                output[y * width_usize + x] = 255;
-            }
-        }
-    }
+    erode_with_predicate(
+        mask.as_raw(),
+        width_usize,
+        height_usize,
+        structure,
+        border_value,
+        |value| value != 0,
+        &mut output,
+        255,
+    );
 
     gray_from_buffer(width, height, output)
 }
@@ -98,53 +226,38 @@ pub fn trimap_from_mask(
         return GrayImage::new(width, height);
     }
 
-    let foreground: Vec<u8> = mask
-        .as_raw()
-        .iter()
-        .map(|&value| {
-            if i32::from(value) > foreground_threshold {
-                255
-            } else {
-                0
-            }
-        })
-        .collect();
-    let background: Vec<u8> = mask
-        .as_raw()
-        .iter()
-        .map(|&value| {
-            if i32::from(value) < background_threshold {
-                255
-            } else {
-                0
-            }
-        })
-        .collect();
-
-    let foreground_mask = gray_from_buffer(width, height, foreground);
-    let background_mask = gray_from_buffer(width, height, background);
     let structure = if erode_size > 0 {
         ErodeStructure::Square(erode_size as usize)
     } else {
         ErodeStructure::Cross
     };
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let mut trimap = vec![128u8; width_usize * height_usize];
 
-    let eroded_foreground = binary_erosion(&foreground_mask, structure, false);
-    let eroded_background = binary_erosion(&background_mask, structure, true);
-
-    let mut trimap = vec![128u8; width as usize * height as usize];
-    let fg = eroded_foreground.as_raw();
-    let bg = eroded_background.as_raw();
-    for (index, value) in trimap.iter_mut().enumerate() {
-        // Match the Python reference: foreground is written first, then
-        // background overwrites it if both eroded masks are true.
-        if fg[index] != 0 {
-            *value = 255;
-        }
-        if bg[index] != 0 {
-            *value = 0;
-        }
-    }
+    // Erode directly from threshold predicates instead of materialising two
+    // extra full-size masks. Match the Python reference: foreground is written
+    // first, then background overwrites it if both eroded masks are true.
+    erode_with_predicate(
+        mask.as_raw(),
+        width_usize,
+        height_usize,
+        structure,
+        false,
+        |value| i32::from(value) > foreground_threshold,
+        &mut trimap,
+        255,
+    );
+    erode_with_predicate(
+        mask.as_raw(),
+        width_usize,
+        height_usize,
+        structure,
+        true,
+        |value| i32::from(value) < background_threshold,
+        &mut trimap,
+        0,
+    );
 
     gray_from_buffer(width, height, trimap)
 }
@@ -162,17 +275,46 @@ fn reflect_index(index: isize, len: usize) -> usize {
     reflected as usize
 }
 
+/// Precompute reflected row bases and column indices for every offset.
+///
+/// Layout is `[y * offsets.len() + offset_index]` and
+/// `[x * offsets.len() + offset_index]` so inner pixel loops read contiguous
+/// tables without recomputing reflection.
+fn reflected_offset_maps(
+    width: usize,
+    height: usize,
+    offsets: &[(isize, isize)],
+) -> (Vec<usize>, Vec<usize>) {
+    let count = offsets.len();
+    let mut rows = vec![0usize; height * count];
+    let mut columns = vec![0usize; width * count];
+    for y in 0..height {
+        for (j, &(dy, _)) in offsets.iter().enumerate() {
+            rows[y * count + j] = reflect_index(y as isize + dy, height) * width;
+        }
+    }
+    for x in 0..width {
+        for (j, &(_, dx)) in offsets.iter().enumerate() {
+            columns[x * count + j] = reflect_index(x as isize + dx, width);
+        }
+    }
+    (rows, columns)
+}
+
 fn grey_erosion(source: &[u8], width: usize, height: usize, offsets: &[(isize, isize)]) -> Vec<u8> {
     let mut output = vec![0u8; width * height];
+    let count = offsets.len();
+    let (rows, columns) = reflected_offset_maps(width, height, offsets);
     for y in 0..height {
+        let row_bases = &rows[y * count..(y + 1) * count];
+        let out_row = y * width;
         for x in 0..width {
+            let xs = &columns[x * count..(x + 1) * count];
             let mut value = u8::MAX;
-            for &(dy, dx) in offsets {
-                let ny = reflect_index(y as isize + dy, height);
-                let nx = reflect_index(x as isize + dx, width);
-                value = value.min(source[ny * width + nx]);
+            for j in 0..count {
+                value = value.min(source[row_bases[j] + xs[j]]);
             }
-            output[y * width + x] = value;
+            output[out_row + x] = value;
         }
     }
     output
@@ -185,15 +327,18 @@ fn grey_dilation(
     offsets: &[(isize, isize)],
 ) -> Vec<u8> {
     let mut output = vec![0u8; width * height];
+    let count = offsets.len();
+    let (rows, columns) = reflected_offset_maps(width, height, offsets);
     for y in 0..height {
+        let row_bases = &rows[y * count..(y + 1) * count];
+        let out_row = y * width;
         for x in 0..width {
+            let xs = &columns[x * count..(x + 1) * count];
             let mut value = 0u8;
-            for &(dy, dx) in offsets {
-                let ny = reflect_index(y as isize + dy, height);
-                let nx = reflect_index(x as isize + dx, width);
-                value = value.max(source[ny * width + nx]);
+            for j in 0..count {
+                value = value.max(source[row_bases[j] + xs[j]]);
             }
-            output[y * width + x] = value;
+            output[out_row + x] = value;
         }
     }
     output
@@ -217,29 +362,46 @@ fn gaussian_blur(source: &[u8], width: usize, height: usize) -> Vec<f64> {
     // SciPy defaults: sigma = 2, truncate = 4.0, radius = int(4 * 2 + 0.5) = 8.
     let kernel = gaussian_kernel(2.0, 8);
     let radius = kernel.len() / 2;
+    let kernel_len = kernel.len();
     let input: Vec<f64> = source.iter().map(|&value| f64::from(value)).collect();
     let mut vertical = vec![0.0f64; width * height];
     let mut horizontal = vec![0.0f64; width * height];
 
+    let mut y_rows = vec![0usize; height * kernel_len];
     for y in 0..height {
+        for k in 0..kernel_len {
+            let sy = reflect_index(y as isize + k as isize - radius as isize, height);
+            y_rows[y * kernel_len + k] = sy * width;
+        }
+    }
+    for y in 0..height {
+        let row_bases = &y_rows[y * kernel_len..(y + 1) * kernel_len];
+        let row = y * width;
         for x in 0..width {
             let mut sum = 0.0;
             for (k, &weight) in kernel.iter().enumerate() {
-                let sy = reflect_index(y as isize + k as isize - radius as isize, height);
-                sum += weight * input[sy * width + x];
+                sum += weight * input[row_bases[k] + x];
             }
-            vertical[y * width + x] = sum;
+            vertical[row + x] = sum;
         }
     }
 
+    let mut x_indices = vec![0usize; width * kernel_len];
+    for x in 0..width {
+        for k in 0..kernel_len {
+            let sx = reflect_index(x as isize + k as isize - radius as isize, width);
+            x_indices[x * kernel_len + k] = sx;
+        }
+    }
     for y in 0..height {
+        let row = y * width;
         for x in 0..width {
+            let xs = &x_indices[x * kernel_len..(x + 1) * kernel_len];
             let mut sum = 0.0;
             for (k, &weight) in kernel.iter().enumerate() {
-                let sx = reflect_index(x as isize + k as isize - radius as isize, width);
-                sum += weight * vertical[y * width + sx];
+                sum += weight * vertical[row + xs[k]];
             }
-            horizontal[y * width + x] = sum;
+            horizontal[row + x] = sum;
         }
     }
 
@@ -255,9 +417,8 @@ pub fn post_process_mask(mask: &GrayImage) -> GrayImage {
         return GrayImage::new(width, height);
     }
 
-    let cross_offsets = erosion_offsets(ErodeStructure::Cross);
-    let eroded = grey_erosion(mask.as_raw(), width_usize, height_usize, &cross_offsets);
-    let opened = grey_dilation(&eroded, width_usize, height_usize, &cross_offsets);
+    let eroded = grey_erosion(mask.as_raw(), width_usize, height_usize, &CROSS_OFFSETS);
+    let opened = grey_dilation(&eroded, width_usize, height_usize, &CROSS_OFFSETS);
     let blurred = gaussian_blur(&opened, width_usize, height_usize);
     let output: Vec<u8> = blurred
         .iter()
@@ -265,4 +426,129 @@ pub fn post_process_mask(mask: &GrayImage) -> GrayImage {
         .collect();
 
     gray_from_buffer(width, height, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestRng {
+        state: u64,
+    }
+
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self { state: seed }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    fn reference_grey_erosion(
+        source: &[u8],
+        width: usize,
+        height: usize,
+        offsets: &[(isize, isize)],
+    ) -> Vec<u8> {
+        let mut output = vec![0u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let mut value = u8::MAX;
+                for &(dy, dx) in offsets {
+                    let ny = reflect_index(y as isize + dy, height);
+                    let nx = reflect_index(x as isize + dx, width);
+                    value = value.min(source[ny * width + nx]);
+                }
+                output[y * width + x] = value;
+            }
+        }
+        output
+    }
+
+    fn reference_grey_dilation(
+        source: &[u8],
+        width: usize,
+        height: usize,
+        offsets: &[(isize, isize)],
+    ) -> Vec<u8> {
+        let mut output = vec![0u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let mut value = 0u8;
+                for &(dy, dx) in offsets {
+                    let ny = reflect_index(y as isize + dy, height);
+                    let nx = reflect_index(x as isize + dx, width);
+                    value = value.max(source[ny * width + nx]);
+                }
+                output[y * width + x] = value;
+            }
+        }
+        output
+    }
+
+    fn reference_gaussian_blur(source: &[u8], width: usize, height: usize) -> Vec<f64> {
+        let kernel = gaussian_kernel(2.0, 8);
+        let radius = kernel.len() / 2;
+        let input: Vec<f64> = source.iter().map(|&value| f64::from(value)).collect();
+        let mut vertical = vec![0.0f64; width * height];
+        let mut horizontal = vec![0.0f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = 0.0;
+                for (k, &weight) in kernel.iter().enumerate() {
+                    let sy = reflect_index(y as isize + k as isize - radius as isize, height);
+                    sum += weight * input[sy * width + x];
+                }
+                vertical[y * width + x] = sum;
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = 0.0;
+                for (k, &weight) in kernel.iter().enumerate() {
+                    let sx = reflect_index(x as isize + k as isize - radius as isize, width);
+                    sum += weight * vertical[y * width + sx];
+                }
+                horizontal[y * width + x] = sum;
+            }
+        }
+        horizontal
+    }
+
+    #[test]
+    fn grey_erosion_and_dilation_match_reference_bit_exact() {
+        let mut rng = TestRng::new(0x6A33);
+        for &(width, height) in &[(1usize, 1usize), (1, 9), (9, 1), (4, 5), (12, 12), (17, 9)] {
+            let source: Vec<u8> = (0..width * height).map(|_| rng.next_u8()).collect();
+            let eroded = grey_erosion(&source, width, height, &CROSS_OFFSETS);
+            let expected_eroded = reference_grey_erosion(&source, width, height, &CROSS_OFFSETS);
+            assert_eq!(eroded, expected_eroded);
+            let dilated = grey_dilation(&source, width, height, &CROSS_OFFSETS);
+            let expected_dilated = reference_grey_dilation(&source, width, height, &CROSS_OFFSETS);
+            assert_eq!(dilated, expected_dilated);
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_matches_reference_bit_exact() {
+        let mut rng = TestRng::new(0xB1A2);
+        for &(width, height) in &[(1usize, 1usize), (1, 9), (9, 1), (4, 5), (12, 12), (17, 9)] {
+            let source: Vec<u8> = (0..width * height).map(|_| rng.next_u8()).collect();
+            let actual = gaussian_blur(&source, width, height);
+            let expected = reference_gaussian_blur(&source, width, height);
+            let actual_bits: Vec<u64> = actual.iter().map(|value| value.to_bits()).collect();
+            let expected_bits: Vec<u64> = expected.iter().map(|value| value.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits);
+        }
+    }
 }

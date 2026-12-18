@@ -1,6 +1,8 @@
 //! `rembg m` — migrate models from the legacy flat `~/.u2net` layout.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use clap::Args;
@@ -59,6 +61,34 @@ fn file_size(path: &Path) -> Result<u64, CliError> {
                 path.display()
             ))
         })
+}
+
+/// Stream-compare two files byte-for-byte. Returns false on a size mismatch
+/// or the first differing chunk.
+fn files_have_equal_contents(a: &Path, b: &Path) -> Result<bool, CliError> {
+    let len = file_size(a)?;
+    if len != file_size(b)? {
+        return Ok(false);
+    }
+    let mut reader_a = BufReader::new(File::open(a).map_err(|error| io_error("open", a, error))?);
+    let mut reader_b = BufReader::new(File::open(b).map_err(|error| io_error("open", b, error))?);
+    let mut buffer_a = vec![0u8; 64 * 1024];
+    let mut buffer_b = vec![0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(buffer_a.len() as u64) as usize;
+        reader_a
+            .read_exact(&mut buffer_a[..chunk])
+            .map_err(|error| io_error("read", a, error))?;
+        reader_b
+            .read_exact(&mut buffer_b[..chunk])
+            .map_err(|error| io_error("read", b, error))?;
+        if buffer_a[..chunk] != buffer_b[..chunk] {
+            return Ok(false);
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(true)
 }
 
 fn display_name(path: &Path) -> String {
@@ -138,7 +168,7 @@ impl MCommand {
 
             let dst = target_root.join("models").join(model).join(&name_os);
             if dst.exists() {
-                if self.delete_source && file_size(&dst)? == file_size(src)? {
+                if self.delete_source && files_have_equal_contents(&dst, src)? {
                     reclaimable.push(src.clone());
                 } else {
                     skipped.push((src.clone(), "already present in the new layout"));

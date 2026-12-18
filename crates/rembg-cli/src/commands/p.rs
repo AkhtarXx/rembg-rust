@@ -15,9 +15,11 @@
 //! normalization works as well.
 
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use clap::Args;
 use rembg_core::{PredictOptions, RemoveOptions, Session, SessionOptions};
@@ -459,14 +461,17 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if metadata.file_type().is_symlink() {
+            // Do not follow symlinked files or directories (avoids cycles and
+            // reading outside the watched input tree).
+            continue;
+        }
         out.push(path.clone());
-        if file_type.is_dir() {
+        if metadata.file_type().is_dir() {
             walk_dir(&path, out);
-        } else if file_type.is_symlink() && path.is_dir() {
-            // Symlinked directories are not followed, to avoid cycles.
         }
     }
 }
@@ -512,8 +517,87 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically replace `path` with `bytes` via a temporary file in the same
+/// directory. On failure the temporary file is removed and any existing
+/// destination is left untouched.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output path has no file name",
+        )
+    })?;
+
+    let mut last_exists_error = None;
+    let mut created = None;
+    for _ in 0..100 {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
+        let candidate = parent.join(temp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temp_path, mut file)) = created else {
+        return Err(last_exists_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create temporary output file",
+            )
+        }));
+    };
+
+    let write_result = file.write_all(bytes).and_then(|_| file.flush());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessOutcome {
+    Ignored,
+    Skipped,
+    Processed,
+    Failed,
+}
+
+fn input_is_newer_than_output(input: &Path, output: &Path) -> bool {
+    let input_modified = std::fs::metadata(input).and_then(|metadata| metadata.modified());
+    let output_modified = std::fs::metadata(output).and_then(|metadata| metadata.modified());
+    match (input_modified, output_modified) {
+        (Ok(input_time), Ok(output_time)) => input_time > output_time,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn process_file(
+fn process_file_attempt(
     input: &Path,
     output_dir: &Path,
     session: &dyn Session,
@@ -521,46 +605,33 @@ fn process_file(
     watch: bool,
     delete_input: bool,
     out: &mut dyn Write,
-) {
+) -> Result<ProcessOutcome, String> {
     if !is_image(input) {
-        return;
+        return Ok(ProcessOutcome::Ignored);
     }
 
     let Some(file_name) = input.file_name() else {
-        return;
+        return Ok(ProcessOutcome::Ignored);
     };
     let each_output = output_dir.join(file_name).with_extension("png");
 
-    if let Some(parent) = each_output.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        let _ = writeln!(out, "{error}");
-        let _ = out.flush();
-        return;
+    if let Some(parent) = each_output.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
 
-    if !each_output.exists() {
-        let bytes = match std::fs::read(input) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = writeln!(out, "{error}");
-                let _ = out.flush();
-                return;
-            }
-        };
-        let cutout = match remove_input_bytes(&bytes, session, options) {
-            Ok(cutout) => cutout,
-            Err(error) => {
-                let _ = writeln!(out, "{error}");
-                let _ = out.flush();
-                return;
-            }
-        };
-        if let Err(error) = std::fs::write(&each_output, cutout) {
-            let _ = writeln!(out, "{error}");
-            let _ = out.flush();
-            return;
-        }
+    let should_process = if !each_output.exists() {
+        true
+    } else if watch {
+        input_is_newer_than_output(input, &each_output)
+    } else {
+        false
+    };
+
+    if should_process {
+        let bytes = std::fs::read(input).map_err(|error| error.to_string())?;
+        let cutout =
+            remove_input_bytes(&bytes, session, options).map_err(|error| error.to_string())?;
+        write_file_atomic(&each_output, &cutout).map_err(|error| error.to_string())?;
 
         if watch {
             let _ = writeln!(
@@ -575,6 +646,7 @@ fn process_file(
             let _ = writeln!(out, "{error}");
         }
         let _ = out.flush();
+        Ok(ProcessOutcome::Processed)
     } else if delete_input {
         let _ = writeln!(
             out,
@@ -583,6 +655,37 @@ fn process_file(
             absolute_path(&each_output).display()
         );
         let _ = out.flush();
+        Ok(ProcessOutcome::Skipped)
+    } else {
+        Ok(ProcessOutcome::Skipped)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_file(
+    input: &Path,
+    output_dir: &Path,
+    session: &dyn Session,
+    options: &RemoveOptions,
+    watch: bool,
+    delete_input: bool,
+    out: &mut dyn Write,
+) -> ProcessOutcome {
+    match process_file_attempt(
+        input,
+        output_dir,
+        session,
+        options,
+        watch,
+        delete_input,
+        out,
+    ) {
+        Ok(outcome) => outcome,
+        Err(message) => {
+            let _ = writeln!(out, "{message}");
+            let _ = out.flush();
+            ProcessOutcome::Failed
+        }
     }
 }
 
@@ -648,6 +751,74 @@ fn remove_stop_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+const WATCH_CHANNEL_CAPACITY: usize = 256;
+const WATCH_STABILITY_ATTEMPTS: usize = 4;
+const WATCH_STABILITY_DELAY: Duration = Duration::from_millis(15);
+const WATCH_PROCESS_ATTEMPTS: usize = 3;
+const WATCH_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+fn regular_file_signature(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    Some((metadata.len(), metadata.modified().ok()))
+}
+
+/// Wait briefly until a file's size and mtime stop changing. Returns false if
+/// the path disappears, becomes a directory/symlink, or is otherwise not a
+/// regular file.
+fn wait_for_stable_file(path: &Path) -> bool {
+    let Some(mut previous) = regular_file_signature(path) else {
+        return false;
+    };
+    for _ in 0..WATCH_STABILITY_ATTEMPTS {
+        std::thread::sleep(WATCH_STABILITY_DELAY);
+        let Some(current) = regular_file_signature(path) else {
+            return false;
+        };
+        if current == previous {
+            return true;
+        }
+        previous = current;
+    }
+    // Still changing after the bounded wait: make one processing attempt; the
+    // retry loop below handles a transient decode/read error without hanging.
+    true
+}
+
+fn process_watched_file(
+    path: &Path,
+    output_dir: &Path,
+    session: &dyn Session,
+    options: &RemoveOptions,
+    delete_input: bool,
+    out: &mut dyn Write,
+) {
+    if !wait_for_stable_file(path) {
+        return;
+    }
+    let mut last_error = None;
+    for attempt in 0..WATCH_PROCESS_ATTEMPTS {
+        match process_file_attempt(path, output_dir, session, options, true, delete_input, out) {
+            Ok(_) => return,
+            Err(message) => {
+                last_error = Some(message);
+                if attempt + 1 < WATCH_PROCESS_ATTEMPTS {
+                    std::thread::sleep(WATCH_RETRY_DELAY);
+                    if !wait_for_stable_file(path) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(message) = last_error {
+        let _ = writeln!(out, "{message}");
+        let _ = out.flush();
+    }
+}
+
 fn watch_directory(
     input_dir: &Path,
     output_dir: &Path,
@@ -658,9 +829,13 @@ fn watch_directory(
 ) -> Result<(), CliFailure> {
     use notify::Watcher;
 
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    // Bounded queue: a burst of filesystem events must never grow memory
+    // without limit or block the watcher callback thread.
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(WATCH_CHANNEL_CAPACITY);
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        let _ = tx.send(result);
+        // Drop events when the queue is full instead of blocking.
+        let _ = tx.try_send(result);
     })
     .map_err(|error| CliFailure::new(1, format!("failed to create file watcher: {error}")))?;
 
@@ -697,7 +872,10 @@ fn watch_directory(
             if !is_direct_child(&path, input_dir) {
                 continue;
             }
-            if !path.exists() || path.is_dir() {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 continue;
             }
             if path.file_name() == Some(OsStr::new("stop.txt")) {
@@ -707,7 +885,7 @@ fn watch_directory(
                 remove_stop_file(&path);
                 return Ok(());
             }
-            process_file(&path, output_dir, session, options, true, delete_input, out);
+            process_watched_file(&path, output_dir, session, options, delete_input, out);
         }
     }
 
@@ -1777,5 +1955,96 @@ mod tests {
             classify_event(EventKind::Remove(notify::event::RemoveKind::File)),
             EventAction::Ignore
         );
+    }
+
+    #[test]
+    fn atomic_write_replaces_output_and_cleans_temp_files_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("out.png");
+        std::fs::write(&target, b"old").expect("write old");
+        write_file_atomic(&target, b"new").expect("atomic replace");
+        assert_eq!(std::fs::read(&target).expect("read new"), b"new");
+
+        // Renaming a file over a directory fails; the temporary file must be
+        // removed and the directory left intact.
+        let bad_target = dir.path().join("bad.png");
+        std::fs::create_dir_all(&bad_target).expect("create dir target");
+        assert!(write_file_atomic(&bad_target, b"payload").is_err());
+        assert!(bad_target.is_dir());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn watch_reprocesses_modified_input_when_output_is_older() {
+        with_tiny_home(|_home, model_path| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let input = dir.path().join("in");
+            let output = dir.path().join("out");
+            std::fs::create_dir_all(&input).expect("input dir");
+            let watched_file = input.join("initial.png");
+            write_test_image(&watched_file, ImageFormat::Png);
+            let mut args = base_args(&input, &output);
+            args.model = "u2net_custom".to_string();
+            args.extras = Some(model_path_json(model_path));
+            args.watch = true;
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let mut stdin = Cursor::new(Vec::new());
+                let result = run_with_io(args, &mut out, &mut err, false, &mut stdin);
+                let _ = tx.send((result, out, err));
+            });
+
+            let produced = output.join("initial.png");
+            assert!(
+                wait_until(|| produced.is_file(), Duration::from_secs(10)),
+                "initial pass did not process initial.png"
+            );
+            let first_output = std::fs::read(&produced).expect("read first output");
+
+            // Ensure the rewritten input has a strictly newer mtime and a
+            // different size so the regenerated PNG is observably different.
+            std::thread::sleep(Duration::from_millis(50));
+            let blue = DynamicImage::ImageRgb8(RgbImage::from_pixel(12, 10, Rgb([0, 0, 255])));
+            blue.save_with_format(&watched_file, ImageFormat::Png)
+                .expect("rewrite input");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut reprocessed = false;
+            while Instant::now() < deadline {
+                if let Ok(bytes) = std::fs::read(&produced)
+                    && bytes != first_output
+                {
+                    reprocessed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if !reprocessed {
+                let _ = std::fs::write(input.join("stop.txt"), "stop");
+                panic!("watch did not reprocess modified input");
+            }
+
+            std::fs::write(input.join("stop.txt"), "stop").expect("write stop");
+            let (result, out, _err) = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("watcher did not stop after stop.txt");
+            handle.join().expect("join watch thread");
+            result.expect("watch exit status");
+            assert!(!input.join("stop.txt").exists());
+            let out_text = String::from_utf8_lossy(&out);
+            assert!(
+                out_text.matches("processed:").count() >= 2,
+                "expected initial processing and reprocess: {out_text}"
+            );
+        });
     }
 }
