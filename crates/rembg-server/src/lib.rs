@@ -6,11 +6,14 @@ pub mod handlers;
 pub mod ssrf;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use axum::http::header::HeaderName;
 use axum::routing::get;
 use rembg_core::session::{DefaultSessionFactory, SessionFactory};
 use rembg_core::{model_names, no_credentials_model_names};
+use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 
 pub use cache::SessionCache;
@@ -22,6 +25,18 @@ pub struct ServerConfig {
     pub allow_remote_models: bool,
     /// Maximum number of sessions kept in memory.
     pub max_sessions: usize,
+    /// Optional cap on distinct pending session builds. `None` uses
+    /// `max(64, max_sessions * 8)`.
+    pub max_pending_sessions: Option<usize>,
+    /// Inference threads applied to sessions when request extras do not
+    /// override them. `None` leaves ONNX Runtime / `OMP_NUM_THREADS` defaults.
+    pub threads: Option<usize>,
+    /// Maximum concurrent image-processing requests; excess requests receive
+    /// `503 Service Unavailable` with `Retry-After: 1`. Clamped to at least 1.
+    pub max_in_flight: usize,
+    /// Timeout for decoding, session creation and inference of one request.
+    /// Expired requests receive `504 Gateway Timeout`.
+    pub request_timeout: Duration,
     /// Largest accepted image, whether uploaded or fetched from a URL.
     pub max_image_bytes: usize,
     /// Room for multipart boundaries and form fields around the upload.
@@ -35,6 +50,10 @@ impl Default for ServerConfig {
         Self {
             allow_remote_models: false,
             max_sessions: 8,
+            max_pending_sessions: None,
+            threads: None,
+            max_in_flight: 64,
+            request_timeout: Duration::from_secs(300),
             max_image_bytes: 50 * 1024 * 1024,
             max_form_overhead_bytes: 1024 * 1024,
             enable_ui: true,
@@ -72,6 +91,7 @@ pub struct AppState {
     pub factory: Arc<dyn SessionFactory>,
     pub allowed_models: Arc<Vec<String>>,
     pub default_model: String,
+    pub in_flight: Arc<Semaphore>,
 }
 
 /// Build the router with the production session factory.
@@ -86,12 +106,18 @@ pub fn build_app_with_factory(config: ServerConfig, factory: Arc<dyn SessionFact
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let default_model = default_model(&config);
+    let cache = match config.max_pending_sessions {
+        Some(max_pending) => SessionCache::with_max_pending(config.max_sessions, max_pending),
+        None => SessionCache::new(config.max_sessions),
+    };
+    let in_flight = Arc::new(Semaphore::new(config.max_in_flight.max(1)));
     let state = AppState {
-        cache: Arc::new(SessionCache::new(config.max_sessions)),
+        cache: Arc::new(cache),
         config: Arc::new(config),
         factory,
         allowed_models: Arc::new(allowed),
         default_model,
+        in_flight,
     };
 
     Router::new()
@@ -103,14 +129,17 @@ pub fn build_app_with_factory(config: ServerConfig, factory: Arc<dyn SessionFact
         .route("/openapi.json", get(docs::openapi_json))
         .route("/", get(docs::ui))
         .route("/healthz", get(handlers::healthz))
+        .route("/readyz", get(handlers::readyz))
         .with_state(state)
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
-                .allow_credentials(false),
+                .allow_credentials(false)
+                .expose_headers([HeaderName::from_static("x-request-id")]),
         )
+        .layer(axum::middleware::from_fn(handlers::request_id_middleware))
 }
 
 /// Bind `host:port` and serve the rembg HTTP API until the process is stopped.
@@ -128,5 +157,36 @@ pub async fn serve_with_factory(
 ) -> std::io::Result<()> {
     let app = build_app_with_factory(config, factory);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, app).await
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("shutdown signal received, stopping server");
 }

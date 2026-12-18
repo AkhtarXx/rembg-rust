@@ -33,23 +33,86 @@ fn compiled_accelerators() -> Vec<String> {
     providers
 }
 
-fn provider_is_compiled(provider: &str) -> bool {
-    if provider.eq_ignore_ascii_case("CPUExecutionProvider") {
-        return true;
+const CPU_PROVIDER: &str = "CPUExecutionProvider";
+
+fn canonical_provider_name(provider: &str) -> Option<&'static str> {
+    [
+        CPU_PROVIDER,
+        "CUDAExecutionProvider",
+        "ROCMExecutionProvider",
+        "DirectMLExecutionProvider",
+        "OpenVINOExecutionProvider",
+    ]
+    .into_iter()
+    .find(|known| known.eq_ignore_ascii_case(provider))
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !list
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(value))
+    {
+        list.push(value.to_owned());
     }
-    if provider.eq_ignore_ascii_case("CUDAExecutionProvider") {
-        return cfg!(feature = "cuda");
+}
+
+/// Result of resolving requested execution providers against a build's
+/// compiled accelerators.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderSelection {
+    /// Providers to hand to ONNX Runtime, in request order without duplicates.
+    pub supported: Vec<String>,
+    /// Requested providers that are unknown or not compiled into this build.
+    pub unsupported: Vec<String>,
+}
+
+/// Resolve the execution provider list for a model load.
+///
+/// An empty request mirrors Python's automatic selection: every accelerator
+/// compiled into this build is used (ONNX Runtime falls back to CPU when none
+/// are compiled). A non-empty request is honored literally, including an
+/// explicit CPU-only list such as `["CPUExecutionProvider"]`; unknown or
+/// uncompiled providers are reported separately so the caller can warn and
+/// fall back to CPU.
+pub fn select_providers(
+    requested: &[String],
+    compiled_accelerators: &[String],
+) -> ProviderSelection {
+    if requested.is_empty() {
+        let mut supported = Vec::new();
+        for accelerator in compiled_accelerators {
+            let canonical = canonical_provider_name(accelerator).unwrap_or(accelerator.as_str());
+            if !canonical.eq_ignore_ascii_case(CPU_PROVIDER) {
+                push_unique(&mut supported, canonical);
+            }
+        }
+        return ProviderSelection {
+            supported,
+            unsupported: Vec::new(),
+        };
     }
-    if provider.eq_ignore_ascii_case("ROCMExecutionProvider") {
-        return cfg!(feature = "rocm");
+
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for provider in requested {
+        let Some(canonical) = canonical_provider_name(provider) else {
+            push_unique(&mut unsupported, provider);
+            continue;
+        };
+        let is_compiled = canonical.eq_ignore_ascii_case(CPU_PROVIDER)
+            || compiled_accelerators
+                .iter()
+                .any(|accelerator| accelerator.eq_ignore_ascii_case(canonical));
+        if is_compiled {
+            push_unique(&mut supported, canonical);
+        } else {
+            push_unique(&mut unsupported, provider);
+        }
     }
-    if provider.eq_ignore_ascii_case("DirectMLExecutionProvider") {
-        return cfg!(feature = "directml");
+    ProviderSelection {
+        supported,
+        unsupported,
     }
-    if provider.eq_ignore_ascii_case("OpenVINOExecutionProvider") {
-        return cfg!(feature = "openvino");
-    }
-    false
 }
 
 /// Initialize the process-global ONNX Runtime environment exactly once.
@@ -70,9 +133,17 @@ pub fn init_ort() -> Result<&'static Environment> {
 /// Options controlling how an ONNX model is loaded.
 #[derive(Debug, Clone, Default)]
 pub struct OrtLoadOptions {
-    /// Number of intra/inter-op threads. `None` leaves ONNX Runtime defaults.
+    /// Number of intra-op threads. `None` leaves ONNX Runtime defaults.
+    ///
+    /// Inter-op threads are left at the ONNX Runtime default because parallel
+    /// graph execution is not enabled. Note that ONNX Runtime builds linked
+    /// against OpenMP may also read `OMP_NUM_THREADS`; the explicit intra-op
+    /// setting is still passed to the session builder, and `OMP_NUM_THREADS`
+    /// remains the fallback used by callers when this option is `None`.
     pub threads: Option<usize>,
-    /// Requested execution providers. Accelerators require the matching Cargo feature.
+    /// Requested execution providers. An empty list auto-selects compiled
+    /// accelerators; a non-empty list is honored literally. Accelerators
+    /// require the matching Cargo feature.
     pub providers: Vec<String>,
 }
 
@@ -83,12 +154,12 @@ pub struct OrtLoadOptions {
 pub fn provider_fallback_warning(requested: &[String], active: &[String]) -> Option<String> {
     let wanted: Vec<&String> = requested
         .iter()
-        .filter(|p| p.as_str() != "CPUExecutionProvider")
+        .filter(|p| !p.eq_ignore_ascii_case(CPU_PROVIDER))
         .collect();
     if wanted.is_empty() {
         return None;
     }
-    if active.iter().any(|p| p != "CPUExecutionProvider") {
+    if active.iter().any(|p| !p.eq_ignore_ascii_case(CPU_PROVIDER)) {
         return None;
     }
     let names: Vec<&str> = wanted.iter().map(|s| s.as_str()).collect();
@@ -106,8 +177,9 @@ fn build_session(
 ) -> Result<Session> {
     let mut builder = Session::builder(env).map_err(ort_error)?;
     if let Some(threads) = options.threads.filter(|&n| n > 0) {
+        // Parallel graph execution is not enabled, so only the intra-op pool
+        // is configured; inter-op threads stay at the ONNX Runtime default.
         builder = builder.with_intra_threads(threads).map_err(ort_error)?;
-        builder = builder.with_inter_threads(threads).map_err(ort_error)?;
     }
 
     #[allow(unused_mut)]
@@ -172,53 +244,32 @@ impl OrtModel {
     pub fn load(path: &Path, options: &OrtLoadOptions) -> Result<Self> {
         let env = init_ort()?;
         // With no explicit provider list, mirror Python's automatic selection
-        // by using every accelerator compiled into this build.
-        let requested: Vec<String> = if options
-            .providers
-            .iter()
-            .any(|p| !p.eq_ignore_ascii_case("CPUExecutionProvider"))
-        {
-            options.providers.clone()
-        } else {
-            compiled_accelerators()
-        };
-        let supported: Vec<String> = requested
-            .iter()
-            .filter(|provider| provider_is_compiled(provider))
-            .cloned()
-            .collect();
-        let unsupported: Vec<String> = requested
-            .iter()
-            .filter(|provider| !provider_is_compiled(provider))
-            .cloned()
-            .collect();
-
-        if !unsupported.is_empty()
+        // by using every accelerator compiled into this build. Any non-empty
+        // list, including an explicit CPU-only list, is honored literally.
+        let selection = select_providers(&options.providers, &compiled_accelerators());
+        if !selection.unsupported.is_empty()
             && let Some(warning) =
-                provider_fallback_warning(&unsupported, &["CPUExecutionProvider".into()])
+                provider_fallback_warning(&selection.unsupported, &[CPU_PROVIDER.into()])
         {
             tracing::warn!(%warning, "requested execution provider is not compiled into this build");
         }
 
         let effective = OrtLoadOptions {
             threads: options.threads,
-            providers: supported,
+            providers: selection.supported,
         };
         let use_accelerators = effective
             .providers
             .iter()
-            .any(|p| !p.eq_ignore_ascii_case("CPUExecutionProvider"));
+            .any(|p| !p.eq_ignore_ascii_case(CPU_PROVIDER));
         let session = if use_accelerators {
             match build_session(env, path, &effective, true) {
                 Ok(session) => session,
                 Err(first_error) => {
                     tracing::warn!(
                         "{}; falling back to CPU ({first_error})",
-                        provider_fallback_warning(
-                            &effective.providers,
-                            &["CPUExecutionProvider".into()]
-                        )
-                        .unwrap_or_else(|| "execution provider failed".into())
+                        provider_fallback_warning(&effective.providers, &[CPU_PROVIDER.into()])
+                            .unwrap_or_else(|| "execution provider failed".into())
                     );
                     build_session(env, path, &effective, false)?
                 }
@@ -312,5 +363,81 @@ impl OrtModel {
             result.push((shape.iter().copied().collect(), data.to_vec()));
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn providers(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn empty_request_auto_selects_every_compiled_accelerator() {
+        let compiled = providers(&["CUDAExecutionProvider", "ROCMExecutionProvider"]);
+        let selection = select_providers(&[], &compiled);
+        assert_eq!(selection.supported, compiled);
+        assert!(selection.unsupported.is_empty());
+
+        let cpu_only = select_providers(&[], &[]);
+        assert!(cpu_only.supported.is_empty());
+        assert!(cpu_only.unsupported.is_empty());
+    }
+
+    #[test]
+    fn explicit_cpu_only_never_selects_compiled_accelerators() {
+        let compiled = providers(&["CUDAExecutionProvider", "ROCMExecutionProvider"]);
+        for requested in [
+            providers(&["CPUExecutionProvider"]),
+            providers(&["cpuexecutionprovider"]),
+            providers(&["CPUExecutionProvider", "CPUExecutionProvider"]),
+        ] {
+            let selection = select_providers(&requested, &compiled);
+            assert_eq!(selection.supported, providers(&["CPUExecutionProvider"]));
+            assert!(selection.unsupported.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_accelerators_are_filtered_against_compiled_features() {
+        let selection = select_providers(
+            &providers(&[
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+                "BogusExecutionProvider",
+            ]),
+            &providers(&["CUDAExecutionProvider"]),
+        );
+        assert_eq!(
+            selection.supported,
+            providers(&["CUDAExecutionProvider", "CPUExecutionProvider"])
+        );
+        assert_eq!(
+            selection.unsupported,
+            providers(&["BogusExecutionProvider"])
+        );
+
+        let selection = select_providers(&providers(&["CUDAExecutionProvider"]), &[]);
+        assert!(selection.supported.is_empty());
+        assert_eq!(selection.unsupported, providers(&["CUDAExecutionProvider"]));
+    }
+
+    #[test]
+    fn duplicate_requested_providers_are_deduplicated() {
+        let selection = select_providers(
+            &providers(&[
+                "CUDAExecutionProvider",
+                "cudaexecutionprovider",
+                "CPUExecutionProvider",
+            ]),
+            &providers(&["CUDAExecutionProvider"]),
+        );
+        assert_eq!(
+            selection.supported,
+            providers(&["CUDAExecutionProvider", "CPUExecutionProvider"])
+        );
+        assert!(selection.unsupported.is_empty());
     }
 }
