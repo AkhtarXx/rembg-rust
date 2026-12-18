@@ -18,6 +18,17 @@ const CG_RTOL: f64 = 1e-7;
 const CG_ATOL: f64 = 0.0;
 /// Hard iteration bound for the conjugate gradient solver.
 const CG_MAX_ITERATIONS: usize = 10_000;
+/// Absolute discard threshold of the incomplete Cholesky factorization.
+const ICHOL_DISCARD_THRESHOLD: f64 = 1e-4;
+/// Relative discard threshold of the incomplete Cholesky factorization.
+const ICHOL_RELATIVE_DISCARD_THRESHOLD: f64 = 0.0;
+/// Maximum number of non-zero entries allowed in the incomplete Cholesky factor.
+const ICHOL_MAX_NNZ: usize = 250_000_000;
+/// Diagonal shifts tried in order when the incomplete Cholesky factorization
+/// is not positive definite (pymatting defaults).
+const ICHOL_SHIFTS: [f64; 12] = [
+    0.0, 1e-4, 1e-3, 1e-2, 0.1, 0.5, 1.0, 10.0, 100.0, 1e3, 1e4, 1e5,
+];
 
 const ML_REGULARIZATION: f32 = 1e-5;
 const ML_GRADIENT_WEIGHT: f32 = 1.0;
@@ -65,6 +76,74 @@ fn centered_window_colors(image: &[[f64; 3]], width: usize, cx: usize, cy: usize
         }
     }
     centered
+}
+
+/// Invert the regularized local color covariance of a 3x3 window, matching
+/// pymatting's `cf_laplacian` arithmetic exactly. The returned entries are
+/// `[m00, m01, m02, m11, m12, m22]`.
+fn window_inverse_covariance(centered: &[[f64; 3]; 9]) -> Result<[f64; 6]> {
+    let mut a00 = LAPLACIAN_EPSILON;
+    let mut a01 = 0.0_f64;
+    let mut a02 = 0.0_f64;
+    let mut a11 = LAPLACIAN_EPSILON;
+    let mut a12 = 0.0_f64;
+    let mut a22 = LAPLACIAN_EPSILON;
+    for c in centered {
+        a00 += c[0] * c[0];
+        a01 += c[0] * c[1];
+        a02 += c[0] * c[2];
+        a11 += c[1] * c[1];
+        a12 += c[1] * c[2];
+        a22 += c[2] * c[2];
+    }
+    a00 /= 9.0;
+    a01 /= 9.0;
+    a02 /= 9.0;
+    a11 /= 9.0;
+    a12 /= 9.0;
+    a22 /= 9.0;
+
+    // This determinant expression matches pymatting's sign convention.
+    let det = a00 * a12 * a12 + a01 * a01 * a22 + a02 * a02 * a11
+        - a00 * a11 * a22
+        - 2.0 * a01 * a02 * a12;
+    if !det.is_finite() || det >= 0.0 {
+        return Err(RembgError::Matting(
+            "singular local color covariance".into(),
+        ));
+    }
+    let inv_det = 1.0 / det;
+    let m00 = (a12 * a12 - a11 * a22) * inv_det;
+    let m01 = (a01 * a22 - a02 * a12) * inv_det;
+    let m02 = (a02 * a11 - a01 * a12) * inv_det;
+    let m11 = (a02 * a02 - a00 * a22) * inv_det;
+    let m12 = (a00 * a12 - a01 * a02) * inv_det;
+    let m22 = (a01 * a01 - a00 * a11) * inv_det;
+    if !(m00.is_finite()
+        && m01.is_finite()
+        && m02.is_finite()
+        && m11.is_finite()
+        && m12.is_finite()
+        && m22.is_finite())
+    {
+        return Err(RembgError::Matting(
+            "non-finite inverse color covariance".into(),
+        ));
+    }
+    Ok([m00, m01, m02, m11, m12, m22])
+}
+
+/// Check whether every pixel of the 3x3 window centered at `(cx, cy)` is known.
+fn window_is_all_known(is_known: &[bool], width: usize, cx: usize, cy: usize) -> bool {
+    for dy in 0..3 {
+        let row = (cy + dy - 1) * width;
+        for dx in 0..3 {
+            if !is_known[row + cx + dx - 1] {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Apply the matting Laplacian (sum of all non-skipped 3x3 window
@@ -119,6 +198,298 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
         sum += x * y;
     }
     sum
+}
+
+/// Sparse matrix in compressed sparse row format.
+struct CsrMatrix {
+    n: usize,
+    indptr: Vec<usize>,
+    indices: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl CsrMatrix {
+    /// Sparse matrix-vector product `out = self * x`, accumulating each row
+    /// in stored column order.
+    fn matvec(&self, x: &[f64], out: &mut [f64]) {
+        for (row, out_row) in out.iter_mut().enumerate().take(self.n) {
+            let mut sum = 0.0_f64;
+            for k in self.indptr[row]..self.indptr[row + 1] {
+                sum += self.values[k] * x[self.indices[k]];
+            }
+            *out_row = sum;
+        }
+    }
+}
+
+/// Sparse unknown-pixel system `L_U x = b`.
+struct SparseSystem {
+    matrix: CsrMatrix,
+    b: Vec<f64>,
+}
+
+enum IcholFailure {
+    NotPositiveDefinite,
+    TooManyNonzeros,
+}
+
+/// Incomplete Cholesky factor `L` in compressed sparse column format.
+struct IcholFactor {
+    n: usize,
+    values: Vec<f64>,
+    indices: Vec<usize>,
+    indptr: Vec<usize>,
+}
+
+impl IcholFactor {
+    /// Apply the preconditioner `M^-1 r = L^-T L^-1 r` in place into `out`.
+    fn apply(&self, rhs: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(rhs);
+        let n = self.n;
+        for j in 0..n {
+            let start = self.indptr[j];
+            let end = self.indptr[j + 1];
+            let l_jj = self.values[start];
+            let temp = out[j] / l_jj;
+            out[j] = temp;
+            for k in start + 1..end {
+                let i = self.indices[k];
+                let l_ij = self.values[k];
+                out[i] -= l_ij * temp;
+            }
+        }
+        for i in (0..n).rev() {
+            let start = self.indptr[i];
+            let end = self.indptr[i + 1];
+            let mut sum = out[i];
+            for k in start + 1..end {
+                let j = self.indices[k];
+                let l_ji = self.values[k];
+                sum -= l_ji * out[j];
+            }
+            let l_ii = self.values[start];
+            out[i] = sum / l_ii;
+        }
+    }
+}
+
+/// One attempt at pymatting's thresholded incomplete Cholesky factorization
+/// with the given diagonal shift. `matrix` is the CSR representation of
+/// `L_U`; its rows are also the CSC columns of `L_U^T`, matching pymatting's
+/// `ichol` input conversion.
+fn ichol_attempt(matrix: &CsrMatrix, shift: f64) -> std::result::Result<IcholFactor, IcholFailure> {
+    let n = matrix.n;
+    let mut s = vec![0usize; n];
+    let mut t = vec![0usize; n];
+    let mut l = vec![-1isize; n];
+    let mut a = vec![0.0_f64; n];
+    let mut r = vec![0.0_f64; n];
+    let mut b = vec![false; n];
+    let mut c: Vec<usize> = Vec::with_capacity(n);
+    let mut d = vec![shift; n];
+    let mut lv: Vec<f64> = Vec::with_capacity(matrix.values.len().saturating_add(n));
+    let mut lr: Vec<usize> = Vec::with_capacity(matrix.indices.len().saturating_add(n));
+    let mut lp = vec![0usize; n + 1];
+
+    for j in 0..n {
+        for idx in matrix.indptr[j]..matrix.indptr[j + 1] {
+            let i = matrix.indices[idx];
+            let value = matrix.values[idx];
+            if i == j {
+                d[j] += value;
+                t[j] = idx + 1;
+            }
+            if i >= j {
+                r[j] += value.abs();
+            }
+        }
+    }
+
+    for j in 0..n {
+        for idx in t[j]..matrix.indptr[j + 1] {
+            let i = matrix.indices[idx];
+            let l_ij = matrix.values[idx];
+            if l_ij != 0.0 && i > j {
+                a[i] += l_ij;
+                if !b[i] {
+                    b[i] = true;
+                    c.push(i);
+                }
+            }
+        }
+
+        let mut k = l[j];
+        while k != -1 {
+            let k_usize = k as usize;
+            let mut k0 = s[k_usize];
+            let k1 = lp[k_usize + 1];
+            let k2 = l[k_usize];
+            let l_jk = lv[k0];
+            k0 += 1;
+            if k0 < k1 {
+                s[k_usize] = k0;
+                let i = lr[k0];
+                l[k_usize] = l[i];
+                l[i] = k;
+                for idx in k0..k1 {
+                    let row = lr[idx];
+                    let l_ik = lv[idx];
+                    a[row] -= l_ik * l_jk;
+                    if !b[row] {
+                        b[row] = true;
+                        c.push(row);
+                    }
+                }
+            }
+            k = k2;
+        }
+
+        if d[j] <= 0.0 {
+            return Err(IcholFailure::NotPositiveDefinite);
+        }
+        if lv.len() + 1 + c.len() > ICHOL_MAX_NNZ {
+            return Err(IcholFailure::TooManyNonzeros);
+        }
+
+        d[j] = d[j].sqrt();
+        lv.push(d[j]);
+        lr.push(j);
+        s[j] = lv.len();
+
+        c.sort_unstable();
+        for &i in &c {
+            let l_ij = a[i] / d[j];
+            // `diag_keep_discarded` defaults to true in pymatting.
+            d[i] -= l_ij * l_ij;
+            let rel = ICHOL_RELATIVE_DISCARD_THRESHOLD * r[j];
+            if l_ij.abs() > ICHOL_DISCARD_THRESHOLD && a[i].abs() > rel {
+                lv.push(l_ij);
+                lr.push(i);
+            }
+            a[i] = 0.0;
+            b[i] = false;
+        }
+        c.clear();
+        lp[j + 1] = lv.len();
+
+        if lp[j] + 1 < lp[j + 1] {
+            let i = lr[lp[j] + 1];
+            l[j] = l[i];
+            l[i] = j as isize;
+        }
+    }
+
+    Ok(IcholFactor {
+        n,
+        values: lv,
+        indices: lr,
+        indptr: lp,
+    })
+}
+
+/// Compute pymatting-compatible ICHOL preconditioner, trying the configured
+/// diagonal shifts in order. Returns `None` when all shifts fail.
+fn ichol_factor(matrix: &CsrMatrix) -> Option<IcholFactor> {
+    for shift in ICHOL_SHIFTS {
+        match ichol_attempt(matrix, shift) {
+            Ok(factor) => return Some(factor),
+            Err(IcholFailure::NotPositiveDefinite) => {}
+            Err(IcholFailure::TooManyNonzeros) => return None,
+        }
+    }
+    None
+}
+
+/// Solve `L_U x = b` for the unknown pixels with ICHOL-preconditioned
+/// conjugate gradient using the sparse Laplacian matrix.
+fn solve_sparse_unknowns(matrix: &CsrMatrix, factor: &IcholFactor, b: &[f64]) -> Result<Vec<f64>> {
+    let m = b.len();
+    let mut x = vec![0.0_f64; m];
+    let mut r = b.to_vec();
+    let norm_b = dot(&r, &r).sqrt();
+    if !norm_b.is_finite() {
+        return Err(RembgError::Matting(
+            "non-finite right-hand side in alpha solve".into(),
+        ));
+    }
+    if norm_b == 0.0 {
+        return Ok(x);
+    }
+
+    let mut z = vec![0.0_f64; m];
+    factor.apply(&r, &mut z);
+    let mut p = z.clone();
+    let mut rz = dot(&r, &z);
+    if !rz.is_finite() || rz <= 0.0 {
+        return Err(RembgError::Matting(
+            "preconditioned residual is not positive".into(),
+        ));
+    }
+
+    let mut ap = vec![0.0_f64; m];
+    let mut converged = false;
+
+    for _ in 0..CG_MAX_ITERATIONS {
+        matrix.matvec(&p, &mut ap);
+
+        let pap = dot(&p, &ap);
+        if !pap.is_finite() || pap <= 0.0 {
+            return Err(RembgError::Matting(
+                "conjugate gradient breakdown (non-positive curvature)".into(),
+            ));
+        }
+        let step = rz / pap;
+        if !step.is_finite() {
+            return Err(RembgError::Matting(
+                "conjugate gradient produced a non-finite step".into(),
+            ));
+        }
+        for k in 0..m {
+            x[k] += step * p[k];
+            r[k] -= step * ap[k];
+        }
+
+        let norm_r = dot(&r, &r).sqrt();
+        if !norm_r.is_finite() {
+            return Err(RembgError::Matting(
+                "conjugate gradient produced a non-finite residual".into(),
+            ));
+        }
+        if norm_r < CG_ATOL || norm_r < CG_RTOL * norm_b {
+            converged = true;
+            break;
+        }
+
+        factor.apply(&r, &mut z);
+        let rz_new = dot(&r, &z);
+        if !rz_new.is_finite() || rz_new <= 0.0 {
+            return Err(RembgError::Matting(
+                "conjugate gradient breakdown (preconditioned residual)".into(),
+            ));
+        }
+        let beta = (1.0 / rz) * rz_new;
+        if !beta.is_finite() {
+            return Err(RembgError::Matting(
+                "conjugate gradient produced a non-finite direction".into(),
+            ));
+        }
+        for k in 0..m {
+            p[k] = z[k] + beta * p[k];
+        }
+        rz = rz_new;
+    }
+
+    if !converged {
+        return Err(RembgError::Matting(format!(
+            "conjugate gradient did not converge within {CG_MAX_ITERATIONS} iterations"
+        )));
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(RembgError::Matting(
+            "solver produced non-finite alpha values".into(),
+        ));
+    }
+    Ok(x)
 }
 
 /// Solve `L_U x = b` for the unknown pixels with Jacobi-preconditioned
@@ -246,68 +617,18 @@ fn build_windows(
     if height >= 3 && width >= 3 {
         for cy in 1..height - 1 {
             for cx in 1..width - 1 {
-                let mut all_known = true;
-                for dy in 0..3 {
-                    let row = (cy + dy - 1) * width;
-                    for dx in 0..3 {
-                        if !is_known[row + cx + dx - 1] {
-                            all_known = false;
-                        }
-                    }
-                }
-                if all_known {
+                if window_is_all_known(is_known, width, cx, cy) {
                     continue;
                 }
 
                 let centered = centered_window_colors(image, width, cx, cy);
-
-                let mut a00 = LAPLACIAN_EPSILON;
-                let mut a01 = 0.0_f64;
-                let mut a02 = 0.0_f64;
-                let mut a11 = LAPLACIAN_EPSILON;
-                let mut a12 = 0.0_f64;
-                let mut a22 = LAPLACIAN_EPSILON;
-                for c in &centered {
-                    a00 += c[0] * c[0];
-                    a01 += c[0] * c[1];
-                    a02 += c[0] * c[2];
-                    a11 += c[1] * c[1];
-                    a12 += c[1] * c[2];
-                    a22 += c[2] * c[2];
-                }
-                a00 /= 9.0;
-                a01 /= 9.0;
-                a02 /= 9.0;
-                a11 /= 9.0;
-                a12 /= 9.0;
-                a22 /= 9.0;
-
-                let det = a00 * (a11 * a22 - a12 * a12) - a01 * (a01 * a22 - a12 * a02)
-                    + a02 * (a01 * a12 - a11 * a02);
-                if !det.is_finite() || det <= 0.0 {
-                    return Err(RembgError::Matting(
-                        "singular local color covariance".into(),
-                    ));
-                }
-                let inv_det = 1.0 / det;
-                let m00 = (a11 * a22 - a12 * a12) * inv_det;
-                let m01 = (a02 * a12 - a01 * a22) * inv_det;
-                let m02 = (a01 * a12 - a02 * a11) * inv_det;
-                let m11 = (a00 * a22 - a02 * a02) * inv_det;
-                let m12 = (a01 * a02 - a00 * a12) * inv_det;
-                let m22 = (a00 * a11 - a01 * a01) * inv_det;
-
-                if !(m00.is_finite()
-                    && m01.is_finite()
-                    && m02.is_finite()
-                    && m11.is_finite()
-                    && m12.is_finite()
-                    && m22.is_finite())
-                {
-                    return Err(RembgError::Matting(
-                        "non-finite inverse color covariance".into(),
-                    ));
-                }
+                let m = window_inverse_covariance(&centered)?;
+                let m00 = m[0];
+                let m01 = m[1];
+                let m02 = m[2];
+                let m11 = m[3];
+                let m12 = m[4];
+                let m22 = m[5];
 
                 for (k, c) in centered.iter().enumerate() {
                     let p0 = m00 * c[0] + m01 * c[1] + m02 * c[2];
@@ -323,7 +644,7 @@ fn build_windows(
                 windows.push(Window {
                     x: cx as u32,
                     y: cy as u32,
-                    m: [m00, m01, m02, m11, m12, m22],
+                    m,
                     centered,
                 });
             }
@@ -331,6 +652,159 @@ fn build_windows(
     }
 
     Ok((windows, diagonal))
+}
+
+/// Number of offset slots in a 5x5 Laplacian stencil (`dy, dx` in `-2..=2`).
+const STENCIL_STRIDE: usize = 25;
+/// Slot index of the center `(dy, dx) = (0, 0)` in a 5x5 stencil.
+const STENCIL_DIAGONAL: usize = 12;
+
+/// Build the sparse unknown-pixel Laplacian `L_U` and right-hand side `b`.
+///
+/// Only rows belonging to unknown pixels are assembled. Entries are
+/// accumulated in pymatting's window/pair order so the resulting matrix
+/// matches `cf_laplacian` closely.
+fn build_sparse_system(
+    image: &[[f64; 3]],
+    width: usize,
+    height: usize,
+    is_known: &[bool],
+    is_fg: &[bool],
+    unknown_pixels: &[usize],
+    unknown_index: &[usize],
+) -> Result<Option<SparseSystem>> {
+    let unknown_count = unknown_pixels.len();
+    let mut stencils = vec![0.0_f64; unknown_count * STENCIL_STRIDE];
+    let mut any_window = false;
+
+    if height >= 3 && width >= 3 {
+        for cy in 1..height - 1 {
+            for cx in 1..width - 1 {
+                if window_is_all_known(is_known, width, cx, cy) {
+                    continue;
+                }
+                any_window = true;
+
+                let centered = centered_window_colors(image, width, cx, cy);
+                let m = window_inverse_covariance(&centered)?;
+
+                for dyi in 0..3 {
+                    let yi = cy + dyi - 1;
+                    for dxi in 0..3 {
+                        let xi = cx + dxi - 1;
+                        let pixel_i = yi * width + xi;
+                        let ui = unknown_index[pixel_i];
+                        if ui == usize::MAX {
+                            continue;
+                        }
+                        let ci = centered[dyi * 3 + dxi];
+                        let c0 = m[0] * ci[0] + m[1] * ci[1] + m[2] * ci[2];
+                        let c1 = m[1] * ci[0] + m[3] * ci[1] + m[4] * ci[2];
+                        let c2 = m[2] * ci[0] + m[4] * ci[1] + m[5] * ci[2];
+                        let base = ui * STENCIL_STRIDE;
+
+                        for dyj in 0..3 {
+                            for dxj in 0..3 {
+                                let cj = centered[dyj * 3 + dxj];
+                                let temp = c0 * cj[0] + c1 * cj[1] + c2 * cj[2];
+                                let diagonal_term =
+                                    if dyi == dyj && dxi == dxj { 1.0 } else { 0.0 };
+                                let value = diagonal_term - (1.0 + temp) / 9.0;
+                                let slot = (dyj + 2 - dyi) * 5 + (dxj + 2 - dxi);
+                                stencils[base + slot] += value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_window {
+        return Ok(None);
+    }
+
+    let mut indptr = Vec::with_capacity(unknown_count + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    let mut b = vec![0.0_f64; unknown_count];
+    indptr.push(0);
+
+    let height_i = height as isize;
+    let width_i = width as isize;
+    for (row, &pixel) in unknown_pixels.iter().enumerate() {
+        let base = row * STENCIL_STRIDE;
+        let diag = stencils[base + STENCIL_DIAGONAL];
+        if !diag.is_finite() || diag < 0.0 {
+            return Err(RembgError::Matting(
+                "invalid matting Laplacian diagonal".into(),
+            ));
+        }
+
+        let x = (pixel % width) as isize;
+        let y = (pixel / width) as isize;
+        let mut rhs_sum = 0.0_f64;
+        for dy_off in -2isize..=2 {
+            let ny = y + dy_off;
+            if ny < 0 || ny >= height_i {
+                continue;
+            }
+            for dx_off in -2isize..=2 {
+                let nx = x + dx_off;
+                if nx < 0 || nx >= width_i {
+                    continue;
+                }
+                let slot = ((dy_off + 2) as usize) * 5 + (dx_off + 2) as usize;
+                let value = stencils[base + slot];
+                let j = (ny as usize) * width + nx as usize;
+                if is_known[j] {
+                    if is_fg[j] {
+                        rhs_sum += value;
+                    }
+                } else {
+                    indices.push(unknown_index[j]);
+                    values.push(value);
+                }
+            }
+        }
+        indptr.push(indices.len());
+
+        let rhs = -rhs_sum;
+        if !rhs.is_finite() {
+            return Err(RembgError::Matting(
+                "non-finite right-hand side in alpha solve".into(),
+            ));
+        }
+        b[row] = rhs;
+    }
+
+    Ok(Some(SparseSystem {
+        matrix: CsrMatrix {
+            n: unknown_count,
+            indptr,
+            indices,
+            values,
+        },
+        b,
+    }))
+}
+
+/// Write the solved unknown-pixel alpha values into the output matte.
+fn write_alpha_solution(
+    alpha: &mut [f32],
+    unknown_pixels: &[usize],
+    solution: &[f64],
+) -> Result<()> {
+    for (k, &pixel) in unknown_pixels.iter().enumerate() {
+        let value = solution[k];
+        if !value.is_finite() {
+            return Err(RembgError::Matting(
+                "solver produced non-finite alpha values".into(),
+            ));
+        }
+        alpha[pixel] = value.clamp(0.0, 1.0) as f32;
+    }
+    Ok(())
 }
 
 /// Estimate alpha from an RGB image and trimap using closed-form matting.
@@ -366,6 +840,7 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
 
     let mut is_fg = vec![false; n];
     let mut is_known = vec![false; n];
+    let mut unknown_index = vec![usize::MAX; n];
     let mut unknown_pixels = Vec::new();
     let mut alpha = vec![0.0_f32; n];
     let mut foreground_count = 0usize;
@@ -382,6 +857,7 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
             is_known[index] = true;
             background_count += 1;
         } else {
+            unknown_index[index] = unknown_pixels.len();
             unknown_pixels.push(index);
         }
     }
@@ -404,10 +880,31 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
         return Ok(alpha);
     }
 
-    let (windows, diagonal) = build_windows(&image_f, width, height, &is_known)?;
+    let Some(system) = build_sparse_system(
+        &image_f,
+        width,
+        height,
+        &is_known,
+        &is_fg,
+        &unknown_pixels,
+        &unknown_index,
+    )?
+    else {
+        // Without any non-skipped 3x3 window the Laplacian is zero; the
+        // unknown system has a zero right-hand side and its minimum-norm
+        // solution is zero.
+        return Ok(alpha);
+    };
 
-    // Without any full 3x3 window the Laplacian is zero; the unknown system
-    // has a zero right-hand side and its minimum-norm solution is zero.
+    if let Some(factor) = ichol_factor(&system.matrix) {
+        let solution = solve_sparse_unknowns(&system.matrix, &factor, &system.b)?;
+        write_alpha_solution(&mut alpha, &unknown_pixels, &solution)?;
+        return Ok(alpha);
+    }
+
+    // Fallback to the matrix-free Jacobi-preconditioned solver when the
+    // incomplete Cholesky factorization cannot be built.
+    let (windows, diagonal) = build_windows(&image_f, width, height, &is_known)?;
     if windows.is_empty() {
         return Ok(alpha);
     }
@@ -443,16 +940,7 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
     }
 
     let solution = solve_unknowns(&unknown_pixels, &inv_diag, &b, width, n, &windows)?;
-
-    for (k, &pixel) in unknown_pixels.iter().enumerate() {
-        let value = solution[k];
-        if !value.is_finite() {
-            return Err(RembgError::Matting(
-                "solver produced non-finite alpha values".into(),
-            ));
-        }
-        alpha[pixel] = value.clamp(0.0, 1.0) as f32;
-    }
+    write_alpha_solution(&mut alpha, &unknown_pixels, &solution)?;
 
     Ok(alpha)
 }
@@ -996,5 +1484,161 @@ mod tests {
     fn cg_constants_match_pymatting_defaults() {
         assert_eq!(CG_RTOL, 1e-7);
         assert_eq!(CG_ATOL, 0.0);
+    }
+
+    fn unknown_split(is_known: &[bool]) -> (Vec<usize>, Vec<usize>) {
+        let mut unknown_pixels = Vec::new();
+        let mut unknown_index = vec![usize::MAX; is_known.len()];
+        for (index, &known) in is_known.iter().enumerate() {
+            if !known {
+                unknown_index[index] = unknown_pixels.len();
+                unknown_pixels.push(index);
+            }
+        }
+        (unknown_pixels, unknown_index)
+    }
+
+    #[test]
+    fn sparse_laplacian_matches_window_reference() {
+        let width = 12;
+        let height = 10;
+        let n = width * height;
+        let image = test_image(width, height);
+        // Leave pixel 0 unknown to cover pymatting's dummy-index-0 edge case.
+        let is_known: Vec<bool> = (0..n).map(|i| i % 7 == 3 || i % 11 == 5).collect();
+        let is_fg: Vec<bool> = (0..n)
+            .map(|i| is_known[i] && i % width < width / 3)
+            .collect();
+        let (unknown_pixels, unknown_index) = unknown_split(&is_known);
+        assert!(!unknown_pixels.is_empty());
+        assert_eq!(unknown_index[0], 0);
+
+        let (windows, _diagonal) = build_windows(&image, width, height, &is_known).unwrap();
+        assert!(!windows.is_empty());
+        let system = build_sparse_system(
+            &image,
+            width,
+            height,
+            &is_known,
+            &is_fg,
+            &unknown_pixels,
+            &unknown_index,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(system.matrix.n, unknown_pixels.len());
+
+        let mut rng = TestRng::new(0xBEEF);
+        let x: Vec<f64> = (0..unknown_pixels.len())
+            .map(|_| rng.next_f64() * 2.0 - 1.0)
+            .collect();
+        let mut full_v = vec![0.0; n];
+        for (k, &pixel) in unknown_pixels.iter().enumerate() {
+            full_v[pixel] = x[k];
+        }
+        let mut expected_full = vec![0.0; n];
+        apply_laplacian(&full_v, &mut expected_full, width, &windows);
+        let mut actual = vec![0.0; unknown_pixels.len()];
+        system.matrix.matvec(&x, &mut actual);
+        for (k, &pixel) in unknown_pixels.iter().enumerate() {
+            let diff = (actual[k] - expected_full[pixel]).abs();
+            assert!(diff <= 1e-12, "matvec diff {diff} at row {k} pixel {pixel}");
+        }
+
+        let mut fg_indicator = vec![0.0; n];
+        for index in 0..n {
+            if is_fg[index] {
+                fg_indicator[index] = 1.0;
+            }
+        }
+        let mut laplacian_fg = vec![0.0; n];
+        apply_laplacian(&fg_indicator, &mut laplacian_fg, width, &windows);
+        for (k, &pixel) in unknown_pixels.iter().enumerate() {
+            let expected_b = -laplacian_fg[pixel];
+            let diff = (system.b[k] - expected_b).abs();
+            assert!(diff <= 1e-12, "rhs diff {diff} at row {k}");
+        }
+    }
+
+    #[test]
+    fn sparse_solver_matches_jacobi_reference() {
+        let width = 12;
+        let height = 10;
+        let n = width * height;
+        let image = test_image(width, height);
+        let is_known: Vec<bool> = (0..n)
+            .map(|index| {
+                let x = index % width;
+                x < 2 || x >= width - 2
+            })
+            .collect();
+        let is_fg: Vec<bool> = (0..n)
+            .map(|index| is_known[index] && index % width < 2)
+            .collect();
+        let (unknown_pixels, unknown_index) = unknown_split(&is_known);
+        let m = unknown_pixels.len();
+        let (windows, diagonal) = build_windows(&image, width, height, &is_known).unwrap();
+        let system = build_sparse_system(
+            &image,
+            width,
+            height,
+            &is_known,
+            &is_fg,
+            &unknown_pixels,
+            &unknown_index,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut foreground_indicator = vec![0.0_f64; n];
+        for index in 0..n {
+            if is_fg[index] {
+                foreground_indicator[index] = 1.0;
+            }
+        }
+        let mut laplacian_fg = vec![0.0_f64; n];
+        apply_laplacian(&foreground_indicator, &mut laplacian_fg, width, &windows);
+        let mut b = vec![0.0_f64; m];
+        let mut inv_diag = vec![1.0_f64; m];
+        for (k, &pixel) in unknown_pixels.iter().enumerate() {
+            b[k] = -laplacian_fg[pixel];
+            if diagonal[pixel] > 0.0 {
+                inv_diag[k] = 1.0 / diagonal[pixel];
+            }
+        }
+
+        let factor = ichol_factor(&system.matrix).unwrap();
+        let actual = solve_sparse_unknowns(&system.matrix, &factor, &system.b).unwrap();
+        let expected = solve_unknowns(&unknown_pixels, &inv_diag, &b, width, n, &windows).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let mut max_diff = 0.0_f64;
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            let diff = (a - e).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        assert!(max_diff <= 1e-6, "sparse vs jacobi max diff = {max_diff}");
+
+        let mut residual = vec![0.0_f64; m];
+        system.matrix.matvec(&actual, &mut residual);
+        for k in 0..m {
+            residual[k] -= system.b[k];
+        }
+        let norm_b = dot(&system.b, &system.b).sqrt();
+        let norm_r = dot(&residual, &residual).sqrt();
+        assert!(
+            norm_r < 1e-7 * norm_b * (1.0 + 1e-9),
+            "relative residual {}",
+            norm_r / norm_b
+        );
+
+        let mut probe = vec![0.0_f64; m];
+        for (k, value) in probe.iter_mut().enumerate() {
+            *value = 1.0 + (k % 5) as f64;
+        }
+        let mut pre = vec![0.0_f64; m];
+        factor.apply(&probe, &mut pre);
+        assert!(dot(&probe, &pre) > 0.0);
     }
 }
