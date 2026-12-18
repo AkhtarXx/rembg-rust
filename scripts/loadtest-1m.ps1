@@ -10,7 +10,11 @@ HTTP multipart requests, and saves the JSON report to loadtest-1m-report.json.
 .PARAMETER ModelPath
 Path to a tiny real ONNX model file implementing the u2net_custom contract
 (float32 input [1,3,320,320], float32 output [1,1,320,320]). If omitted, the
-script checks $env:REMBG_TINY_MODEL and then tests\fixtures\tiny.onnx.
+script checks $env:REMBG_TINY_MODEL and then tests\fixtures\onnx\tiny_u2net.onnx.
+
+.PARAMETER HomeDir
+Optional isolated REMBG_HOME directory. Defaults to a unique temporary
+directory under $env:TEMP (rembg-loadtest-<guid>).
 
 .EXAMPLE
 .\scripts\loadtest-1m.ps1 -ModelPath C:\models\tiny.onnx
@@ -30,6 +34,7 @@ param(
     [string]$ModelPath = "",
     [string]$ReportPath = "",
     [string]$TargetDir = "",
+    [string]$HomeDir = "",
     [switch]$SkipBuild
 )
 
@@ -80,12 +85,9 @@ if (-not [string]::IsNullOrWhiteSpace($ModelPath)) {
     }
     $tinySource = (Resolve-Path -LiteralPath $env:REMBG_TINY_MODEL).Path
 } else {
-    foreach ($candidate in @("tests\fixtures\onnx\tiny_u2net.onnx", "tests\fixtures\tiny.onnx")) {
-        $fixture = Join-Path $repoRoot $candidate
-        if (Test-Path -LiteralPath $fixture -PathType Leaf) {
-            $tinySource = (Resolve-Path -LiteralPath $fixture).Path
-            break
-        }
+    $fixture = Join-Path $repoRoot "tests\fixtures\onnx\tiny_u2net.onnx"
+    if (Test-Path -LiteralPath $fixture -PathType Leaf) {
+        $tinySource = (Resolve-Path -LiteralPath $fixture).Path
     }
 }
 if ($null -eq $tinySource) {
@@ -104,7 +106,7 @@ if (-not $SkipBuild) {
     Write-Host "[loadtest] Building release binaries (rembg-cli, rembg-loadtest)..."
     Push-Location -Path $repoRoot
     try {
-        & cargo build --release -p rembg-cli -p rembg-loadtest
+        & cargo build --release -p rembg-cli -p rembg-loadtest --locked
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE."
         }
@@ -117,18 +119,25 @@ $releaseDir = Join-Path $TargetDir "release"
 $rembgExe = Join-Path $releaseDir "rembg.exe"
 $loadtestExe = Join-Path $releaseDir "rembg-loadtest.exe"
 if (-not (Test-Path -LiteralPath $rembgExe -PathType Leaf)) {
-    throw "Server binary not found: $rembgExe (build with: cargo build --release -p rembg-cli -p rembg-loadtest)."
+    throw "Server binary not found: $rembgExe (build with: cargo build --release -p rembg-cli -p rembg-loadtest --locked)."
 }
 if (-not (Test-Path -LiteralPath $loadtestExe -PathType Leaf)) {
-    throw "Load-test binary not found: $loadtestExe (build with: cargo build --release -p rembg-cli -p rembg-loadtest)."
+    throw "Load-test binary not found: $loadtestExe (build with: cargo build --release -p rembg-cli -p rembg-loadtest --locked)."
 }
 
-# Prepare a clean temporary REMBG_HOME with the tiny model inside the models root.
-$tempRoot = $env:TEMP
-if ([string]::IsNullOrWhiteSpace($tempRoot)) {
-    $tempRoot = [System.IO.Path]::GetTempPath()
+# Prepare an isolated REMBG_HOME with the tiny model inside the models root.
+if ([string]::IsNullOrWhiteSpace($HomeDir)) {
+    $tempRoot = $env:TEMP
+    if ([string]::IsNullOrWhiteSpace($tempRoot)) {
+        $tempRoot = [System.IO.Path]::GetTempPath()
+    }
+    $loadtestHome = Join-Path $tempRoot ("rembg-loadtest-" + [System.Guid]::NewGuid().ToString("N"))
+} else {
+    if (-not [System.IO.Path]::IsPathRooted($HomeDir)) {
+        $HomeDir = Join-Path $repoRoot $HomeDir
+    }
+    $loadtestHome = [System.IO.Path]::GetFullPath($HomeDir)
 }
-$loadtestHome = Join-Path $tempRoot "rembg-loadtest-home"
 $modelDir = Join-Path (Join-Path $loadtestHome "models") "u2net_custom"
 if (-not (Test-Path -LiteralPath $modelDir)) {
     New-Item -ItemType Directory -Path $modelDir -Force | Out-Null
@@ -137,6 +146,7 @@ $modelDest = Join-Path $modelDir "tiny.onnx"
 if ($tinySource -ne $modelDest) {
     Copy-Item -LiteralPath $tinySource -Destination $modelDest -Force
 }
+Write-Host "[loadtest] Using isolated REMBG_HOME: $loadtestHome"
 
 $serverOutLog = Join-Path $loadtestHome "server.stdout.log"
 $serverErrLog = Join-Path $loadtestHome "server.stderr.log"
@@ -167,14 +177,14 @@ try {
         "--host", "127.0.0.1",
         "--port", "$Port",
         "--no-ui",
+        "--max-sessions", "4",
         "--log_level", "warn"
     )
     Write-Host "[loadtest] Starting server on http://127.0.0.1:$Port ..."
     $serverProcess = Start-Process -FilePath $rembgExe -ArgumentList $serverArgs -WorkingDirectory $repoRoot -PassThru -NoNewWindow -RedirectStandardOutput $serverOutLog -RedirectStandardError $serverErrLog
 
     $healthUrls = @(
-        "http://127.0.0.1:$Port/openapi.json",
-        "http://127.0.0.1:$Port/api"
+        "http://127.0.0.1:$Port/healthz"
     )
     $ready = $false
     $deadline = (Get-Date).AddSeconds($ServerStartTimeoutSecs)
@@ -203,7 +213,7 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if (-not $ready) {
-        throw "rembg server did not become ready within $ServerStartTimeoutSecs seconds (tried /openapi.json and /api)."
+        throw "rembg server did not become ready within $ServerStartTimeoutSecs seconds (tried /healthz)."
     }
     Write-Host "[loadtest] Server is ready."
 
@@ -229,6 +239,15 @@ try {
     & $loadtestExe @loadtestArgs
     $loadtestExit = $LASTEXITCODE
 
+    $serverAlive = -not $serverProcess.HasExited
+    if (-not $serverAlive) {
+        $errTail = ""
+        if (Test-Path -LiteralPath $serverErrLog) {
+            $errTail = (Get-Content -LiteralPath $serverErrLog -Tail 20 -ErrorAction SilentlyContinue) -join [Environment]::NewLine
+        }
+        Write-Host "[loadtest] Server exited during the load test with code $($serverProcess.ExitCode). Server stderr:`n$errTail"
+    }
+
     $failureTotal = -1
     if (Test-Path -LiteralPath $ReportPath -PathType Leaf) {
         try {
@@ -239,10 +258,10 @@ try {
                     $failureTotal += [int64]$property.Value
                 }
             }
-            if (($loadtestExit -eq 0) -and ($report.completed -eq $Requests) -and ($report.successes -eq $Requests) -and ($failureTotal -eq 0)) {
+            if (($loadtestExit -eq 0) -and $serverAlive -and ($report.requested -eq $Requests) -and ($report.completed -eq $Requests) -and ($report.successes -eq $Requests) -and ($failureTotal -eq 0)) {
                 $passed = $true
             }
-            Write-Host ("[loadtest] Report: completed={0}/{1} successes={2} failures={3} elapsed={4}s rps={5}" -f $report.completed, $report.requested, $report.successes, $failureTotal, $report.elapsed_secs, $report.requests_per_sec)
+            Write-Host ("[loadtest] Report: completed={0}/{1} requested={2} successes={3} failures={4} elapsed={5}s rps={6}" -f $report.completed, $report.requested, $Requests, $report.successes, $failureTotal, $report.elapsed_secs, $report.requests_per_sec)
         } catch {
             Write-Host "[loadtest] Failed to parse report ${ReportPath}: $($_.Exception.Message)"
         }
@@ -252,8 +271,10 @@ try {
 
     if ($passed) {
         Write-Host "[loadtest] PASS: $Requests real HTTP requests completed with zero failures. Report: $ReportPath"
+        Write-Host "[loadtest] Server logs: $serverOutLog and $serverErrLog"
     } else {
-        Write-Host "[loadtest] FAIL: exit code $loadtestExit, report: $ReportPath"
+        Write-Host "[loadtest] FAIL: exit code $loadtestExit, serverAlive=$serverAlive, report: $ReportPath"
+        Write-Host "[loadtest] Server logs: $serverOutLog and $serverErrLog"
     }
 } finally {
     if ($null -ne $serverProcess) {

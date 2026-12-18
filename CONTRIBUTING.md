@@ -7,8 +7,9 @@ contracts.
 
 ## Development environment
 
-- Install Rust 1.92 or newer. `rust-toolchain.toml` selects the stable toolchain
-  with `rustfmt` and `clippy` components.
+- Install Rust 1.92 or newer (CI checks the 1.92.0 MSRV).
+  `rust-toolchain.toml` selects the stable toolchain with `rustfmt` and
+  `clippy` components; the Docker images pin Rust 1.100.1.
 - On Debian/Ubuntu, install `pkg-config`, `libssl-dev`, and `cmake` so `ort-sys`
   and the TLS dependencies can build.
 - `protoc` is vendored by `protoc-bin-vendored`; do not install it separately.
@@ -18,7 +19,7 @@ contracts.
 Build the workspace:
 
 ```bash
-cargo build --release --workspace
+cargo build --release --workspace --locked
 ```
 
 The CLI binary is `target/release/rembg` (`target\release\rembg.exe` on
@@ -36,8 +37,10 @@ cargo clippy --workspace --all-targets --locked
 
 `rustfmt.toml` uses stable options only (`edition = "2024"`, `max_width = 100`,
 `use_field_init_shorthand = true`). The workspace denies `unsafe_code` and
-enables the pedantic Clippy lint group, so prefer explicit, documented code and
-avoid `unwrap()`/`expect()` in non-test code.
+configures the pedantic Clippy group, `unwrap_used`, `expect_used`, and
+`panic` as warnings. CI denies warnings for library and binary targets and
+also lints all targets, so prefer explicit, documented code and avoid
+`unwrap()`/`expect()` in non-test code.
 
 ## Tests
 
@@ -65,11 +68,12 @@ unless you have run it and recorded the results.
   environment variables, or Docker images change.
 - Add or update tests for bug fixes and new behavior.
 - Make sure the Markdown stays lint-clean with `.markdownlint.yaml`.
-- Do not commit generated build artifacts, production model files (`*.onnx`, `*.part`) — the tiny checked-in `tests/fixtures/onnx/*.onnx` test fixtures are the exception —
-  `.rembg/` or `.u2net/` directories, load-test reports, or local environment
-  files. `Cargo.lock` is committed for this workspace.
-- Do not commit secrets, API keys, tokens, certificates, or `.env`/`.dev.vars`
-  files. Use environment variables or local untracked files for credentials.
+- Do not commit generated build artifacts, production model files (`*.onnx`,
+  `*.part`) — the tiny checked-in `tests/fixtures/onnx/*.onnx` test fixtures
+  are the exception — `.rembg/` or `.u2net/` directories, load-test reports, or
+  local environment files. `Cargo.lock` is committed for this workspace.
+- Do not commit secrets, API keys, tokens, certificates, or `.env` files. Use
+  environment variables or local untracked files for credentials.
 
 ## Models and licensing
 
@@ -84,13 +88,15 @@ weights have their own licenses, independent of the code:
 - Other models have their own upstream licenses; check the linked source before
   using a model commercially.
 
-Do not bundle model weights in the repository or Docker images. When adding a
-new model or checkpoint, document its source URL, checksum, and license notes
-in the README and keep the checksum verification path intact.
+Do not bundle model weights in the repository or Docker images. The only
+exception is the tiny synthetic ONNX test fixtures under `tests/fixtures/onnx/`,
+which are used by the test suite and load generator. When adding a new model or
+checkpoint, document its source URL, checksum, and license notes in the README
+and keep the checksum verification path intact.
 
 ## CI
 
-`.github/workflows/ci.yml` runs formatting, Clippy, tests on Ubuntu and Windows,
-a release build, and a Docker build with a `rembg --version` smoke test. The
-legacy Python workflows under `.github/workflows/` are kept temporarily and
-should be removed when the Python implementation is retired.
+`.github/workflows/ci.yml` runs formatting, Clippy, an MSRV check on Rust
+1.92.0, tests on Ubuntu, Windows, and macOS 14 (arm64), a release build, and a
+Docker build with a CLI `rembg --version` smoke test plus an HTTP API smoke
+test against the checked-in tiny ONNX model.

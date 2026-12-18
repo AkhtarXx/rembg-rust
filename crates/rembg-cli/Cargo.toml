@@ -22,11 +22,9 @@ openvino = ["rembg-core/openvino"]
 [dependencies]
 clap.workspace = true
 image.workspace = true
-indicatif.workspace = true
 notify.workspace = true
 rembg-core = { path = "../rembg-core" }
 rembg-server = { path = "../rembg-server" }
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

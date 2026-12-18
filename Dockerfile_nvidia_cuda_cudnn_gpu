@@ -19,6 +19,7 @@
 # `rembg-core/cuda` (which enables `ort/cuda`).
 
 ARG CUDA_VERSION=13.0.1
+ARG RUST_VERSION=1.100.1
 
 FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS builder
 
@@ -36,23 +37,31 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
+# Install the same pinned Rust toolchain as the CPU image. The toolchain is
+# selected explicitly below; the repository's rust-toolchain.toml is removed
+# before building so rustup does not try to sync the stable channel.
+ARG RUST_VERSION
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain stable --profile minimal
-ENV PATH="/root/.cargo/bin:${PATH}"
+    | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal --no-modify-path
+ENV PATH="/root/.cargo/bin:${PATH}" \
+    RUSTUP_TOOLCHAIN="${RUST_VERSION}"
 
 WORKDIR /build
 
-COPY . .
+# Copy only the manifests and crate sources needed to build the CLI so that
+# unrelated files do not invalidate the Cargo cache.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
 
-# Use the rustup stable toolchain installed above instead of resolving the
-# repository toolchain file inside the build image.
 RUN rm -f rust-toolchain.toml
 
-RUN cargo build --release -p rembg-cli --features cuda --bin rembg --locked
-
-# Copy ONNX Runtime and provider shared libraries produced by ort's
-# copy-dylibs feature, dereferencing symlinks into the cargo cache.
-RUN mkdir -p /out/lib \
+# BuildKit cache mounts keep the Cargo registry and compiled dependencies
+# across rebuilds. The artifacts are copied to /out in the same RUN because
+# cache mounts are not persisted in the image layer.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release -p rembg-cli --features cuda --bin rembg --locked \
+    && mkdir -p /out/lib \
     && find target/release -maxdepth 1 -name '*onnxruntime*.so*' \
         -exec cp -Lv {} /out/lib/ \; \
     && install -m 0755 target/release/rembg /out/rembg
@@ -81,7 +90,17 @@ RUN groupadd --system --gid 10001 rembg \
 
 COPY --from=builder /out/rembg /usr/local/bin/rembg
 COPY --from=builder /out/lib/ /usr/local/lib/
-RUN ldconfig
+# The NVIDIA driver library (libcuda.so.1) is injected at container runtime by
+# the NVIDIA Container Toolkit, so ignore it when checking for missing libraries
+# at image build time.
+RUN ldconfig \
+    && missing="$(ldd /usr/local/bin/rembg /usr/local/lib/*onnxruntime*.so* 2>&1 \
+        | grep 'not found' | grep -Ev 'libcuda\.so|libnvidia-' || true)" \
+    && if [ -n "$missing" ]; then \
+        printf '%s\n' "$missing" >&2; \
+        echo "error: runtime shared libraries are missing" >&2; \
+        exit 1; \
+    fi
 
 WORKDIR /data/rembg
 
@@ -90,5 +109,7 @@ EXPOSE 7000
 
 USER rembg
 
+# No container HEALTHCHECK is defined because the runtime image has no curl or
+# wget. Probe GET /healthz from the host or orchestrator instead.
 ENTRYPOINT ["rembg"]
 CMD ["s", "--host", "0.0.0.0", "--port", "7000", "--log_level", "info"]

@@ -557,6 +557,81 @@ fn custom_fields_query_image_and_report_file_are_sent() -> Result<()> {
 }
 
 #[test]
+fn warmup_failures_fail_the_run_unless_allowed() -> Result<()> {
+    fn start_flaky_server() -> Result<TestServer> {
+        let seen = Arc::new(AtomicUsize::new(0));
+        TestServer::start(move |_req| {
+            if seen.fetch_add(1, Ordering::SeqCst) < 3 {
+                TestResponse::status(500)
+            } else {
+                TestResponse::ok_png()
+            }
+        })
+    }
+
+    let server = start_flaky_server()?;
+    let url = server.url();
+    let args = [
+        "--url",
+        &url,
+        "--requests",
+        "20",
+        "--concurrency",
+        "4",
+        "--generate-image",
+        "--warmup",
+        "3",
+        "--progress-every",
+        "0",
+    ];
+    let output = run_loadtest(&args)?;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "warmup failures should fail by default; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warmup failures"),
+        "expected warmup failure message, got: {stderr}"
+    );
+    let report = parse_report(&output)?;
+    assert_eq!(report["requested"], 20);
+    assert_eq!(report["completed"], 20);
+    assert_eq!(report["successes"], 20);
+    assert_eq!(report["failures"], json!({}));
+
+    let server = start_flaky_server()?;
+    let url = server.url();
+    let output = run_loadtest(&[
+        "--url",
+        &url,
+        "--requests",
+        "20",
+        "--concurrency",
+        "4",
+        "--generate-image",
+        "--warmup",
+        "3",
+        "--progress-every",
+        "0",
+        "--allow-warmup-errors",
+    ])?;
+    ensure!(
+        output.status.success(),
+        "--allow-warmup-errors should accept warmup failures; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = parse_report(&output)?;
+    assert_eq!(report["requested"], 20);
+    assert_eq!(report["completed"], 20);
+    assert_eq!(report["successes"], 20);
+    assert_eq!(report["failures"], json!({}));
+    Ok(())
+}
+
+#[test]
 fn default_embedded_png_is_used_when_no_image_or_flag_is_given() -> Result<()> {
     let server = TestServer::start(|req| {
         let filename_ok = multipart_body(req).is_some_and(|body| {

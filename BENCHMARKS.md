@@ -1,21 +1,23 @@
 ﻿# Benchmarks and verification
 
 All numbers below were produced by real runs on 2026-12-18. No numbers are
-estimated or mocked. Raw reports from local runs are kept outside the repository
-(`rembg-bench-results/` and `benchmarks/results/`, which is gitignored).
+estimated or mocked. Raw reports from local runs are kept outside version
+control (`rembg-bench-results/` and `benchmarks/results/`).
 
 ## Summary
 
 | Test | Scope | Result |
 | --- | --- | --- |
-| Workspace test suite | 304 tests across core, server, CLI, load generator | **304 passed, 0 failed** |
-| Real model parity (`u2netp`) | Rust CLI vs original Python on `anime-girl-1.jpg` | mask IoU **0.9986**, alpha MAE **0.082**, RGB MAE **0.033** (container comparison: **0.025**) |
-| Local 500k load test | 500,000 real HTTP + real ONNX inference requests, concurrency 64 | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, 23.2 min |
-| Local container benchmark | Rust vs Python, Docker 2 CPU / 4 GB, `u2netp` | Rust cold start 0.31 s vs Python 113.6 s; memory 539 MiB vs 2.95 GiB |
+| Workspace test suite | core, server, CLI, load generator | **304 passed, 0 failed** at the benchmark run (305 with the later warmup-failure test) |
+| Real model parity (`u2netp`) | Rust CLI vs original Python on single fixture `anime-girl-1.jpg` | mask IoU **0.9986**, alpha MAE **0.082/255**, RGB MAE **0.033/255** local CLI run (**0.0251/255** in container rerun) |
+| Local 500k load test | tiny-model stability soak: 500,000 real HTTP + real ONNX inference requests, concurrency 64 | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, 23.2 min |
+| Local container benchmark | Rust vs Python, Docker 2 CPU / 4 GB, `u2netp` | Rust HTTP readiness 0.31 s vs Python 113.6 s; memory 539 MiB vs 2.95 GiB |
 
 ## 1. Correctness and parity
 
-- `cargo test --workspace --all-targets --locked`: **304 tests passed**.
+- `cargo test --workspace --all-targets --locked`: **304 tests passed** at
+  the benchmark run; the current suite adds one warmup-failure test in
+  `rembg-loadtest` (305 total).
 - Tests include real ONNX Runtime execution of checked-in tiny ONNX graphs
   (`tests/fixtures/onnx/`): `u2net_custom` end-to-end, SAM encoder/decoder,
   ViTMatte, fp16 conversion/caching, plus the HTTP server over a real TCP
@@ -26,15 +28,26 @@ estimated or mocked. Raw reports from local runs are kept outside the repository
   - Python reference: 850x601 RGBA, foreground coverage 0.19466
   - Mask IoU @128: **0.9986**
   - Alpha MAE: **0.082 / 255**
-  - RGB MAE: **0.033 / 255**
+  - RGB MAE: **0.033 / 255** (local CLI run; the container comparison in
+    section 3 measured **0.0251 / 255** on the same fixture, and the two
+    measurements are reported separately rather than averaged)
 
-## 2. Local 500,000-request load test
+Parity is a single-image check with one model (`u2netp`), not a broad accuracy
+benchmark. Pixel output is not bit-identical between the Rust and Python
+implementations, and any accuracy tolerances used by opt-in parity tests are
+intentionally loose; do not interpret these numbers as zero accuracy loss
+across models or images.
 
-Release binary (`rembg s --no-ui --max-sessions 4`) running locally, driven by
-the Rust `rembg-loadtest` generator over real HTTP/1.1 keep-alive connections
-with real multipart uploads and real ONNX Runtime inference of the checked-in
-tiny model (`u2net_custom`, `tiny_u2net.onnx`). Every 200 response was verified
-to start with the PNG signature.
+## 2. Local 500,000-request load test (tiny-model stability soak)
+
+This is a stability soak of the full HTTP, multipart, image decode/encode, and
+real ONNX Runtime pipeline using the checked-in tiny model, not a throughput
+benchmark for production models (which are much slower). The release binary
+(`rembg s --no-ui --max-sessions 4`) ran locally, driven by the Rust
+`rembg-loadtest` generator over real HTTP/1.1 keep-alive connections with real
+multipart uploads and real ONNX Runtime inference of the checked-in tiny model
+(`u2net_custom`, `tiny_u2net.onnx`). Every 200 response was checked for the
+8-byte PNG signature (a fast signature-only check, not a full PNG decode).
 
 | Metric | Value |
 | --- | ---: |
@@ -51,8 +64,9 @@ to start with the PNG signature.
 | Max | 1952.0 ms |
 | Response bytes | 43,000,000 |
 
-A 1,000,000-request run uses the same script with default parameters; it was not
-run in this session (at the measured rate it would take roughly 46 minutes).
+A 1,000,000-request run has not been performed. The runner script defaults to
+1,000,000 requests; the measured run above was invoked with `-Requests 500000`
+(at 358.9 req/s, 1,000,000 requests would take roughly 46 minutes).
 
 ## 3. Local container benchmark (Rust vs original Python)
 
@@ -61,9 +75,13 @@ and `OMP_NUM_THREADS=2`, preloading `u2netp`. Accuracy fixture:
 `tests/fixtures/anime-girl-1.jpg`; latency/throughput/soak fixture:
 `tests/fixtures/car-1.jpg`.
 
+The cold-start column measures time until the server answered an HTTP readiness
+request (`200`), not time until a model session is loaded; both servers load
+the `u2netp` session lazily on the first inference request.
+
 | Metric | Rust | Original Python |
 | --- | ---: | ---: |
-| Cold start to ready HTTP 200 | **310 ms** | 113,563 ms |
+| Cold start to first HTTP 200 (readiness only, model not loaded) | **310 ms** | 113,563 ms |
 | Sequential mean latency (8 req) | 905.6 ms | 897.6 ms |
 | Throughput, concurrency 4 (10 req) | **0.955 req/s** | 0.507 req/s |
 | Soak valid requests (concurrency 8) | 100/100 | 100/100 |
@@ -81,5 +99,6 @@ Accuracy between the two containers on `u2netp`:
 | RGB MAE | 0.0251 / 255 |
 | Foreground coverage | 0.19462 (Rust) / 0.19466 (Python) |
 
-A separate private edge-container validation was also performed; its
-deployment configuration is intentionally not part of this public repository.
+The container rerun measured RGB MAE 0.0251/255 versus 0.033/255 in the local
+CLI run in section 1; both are single-image measurements on the same fixture
+and are reported separately.
