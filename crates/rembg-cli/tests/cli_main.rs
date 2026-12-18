@@ -1123,6 +1123,43 @@ fn m_mismatched_copy_is_left_alone() {
 }
 
 #[test]
+fn m_same_size_different_content_is_left_alone() {
+    let layout = migrate_layout();
+    let first = run_m(&layout, &[]);
+    assert!(first.status.success(), "stderr: {}", text(&first.stderr));
+
+    let dst = layout.new.join("models").join("u2net").join("u2net.onnx");
+    // Same byte length as the source ("u2net"), different content.
+    std::fs::write(&dst, "U2NET").expect("corrupt destination with same size");
+    assert_eq!(
+        std::fs::metadata(&dst).expect("dst metadata").len(),
+        std::fs::metadata(layout.legacy.join("u2net.onnx"))
+            .expect("src metadata")
+            .len()
+    );
+
+    let second = run_m(&layout, &["--delete-source"]);
+    assert!(second.status.success(), "stderr: {}", text(&second.stderr));
+    assert!(
+        layout.legacy.join("u2net.onnx").exists(),
+        "source must be kept when destination content differs"
+    );
+    let stdout = text(&second.stdout);
+    assert!(
+        stdout.contains("skipped u2net.onnx: already present in the new layout"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("removing u2net.onnx"),
+        "u2net.onnx must not be reclaimed: {stdout}"
+    );
+    assert!(
+        stdout.contains("reclaimed 3"),
+        "the three identical files should still be reclaimed: {stdout}"
+    );
+}
+
+#[test]
 fn m_missing_legacy_dir_is_not_an_error() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();

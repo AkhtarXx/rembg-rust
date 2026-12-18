@@ -375,3 +375,237 @@ fn post_process_mask_removes_isolated_specks_and_handles_edges() {
     assert_gray_eq(&post_process_mask(&gray(1, 1, &[255])), &gray(1, 1, &[255]));
     assert_gray_eq(&post_process_mask(&gray(1, 1, &[0])), &gray(1, 1, &[0]));
 }
+
+/// Straightforward per-pixel reference matching the original implementation.
+fn binary_erosion_reference(
+    mask: &GrayImage,
+    structure: ErodeStructure,
+    border_value: bool,
+) -> GrayImage {
+    let (width, height) = mask.dimensions();
+    let offsets: Vec<(isize, isize)> = match structure {
+        ErodeStructure::Cross => vec![(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)],
+        ErodeStructure::Square(size) => {
+            let origin = (size / 2) as isize;
+            let mut offsets = Vec::with_capacity(size * size);
+            for sy in 0..size {
+                for sx in 0..size {
+                    offsets.push((sy as isize - origin, sx as isize - origin));
+                }
+            }
+            offsets
+        }
+    };
+    let width_i = width as isize;
+    let height_i = height as isize;
+    GrayImage::from_fn(width, height, |x, y| {
+        let mut keep = true;
+        for &(dy, dx) in &offsets {
+            let ny = y as isize + dy;
+            let nx = x as isize + dx;
+            let foreground = if ny >= 0 && ny < height_i && nx >= 0 && nx < width_i {
+                mask.get_pixel(nx as u32, ny as u32)[0] != 0
+            } else {
+                border_value
+            };
+            if !foreground {
+                keep = false;
+                break;
+            }
+        }
+        Luma([if keep { 255 } else { 0 }])
+    })
+}
+
+fn trimap_from_mask_reference(
+    mask: &GrayImage,
+    foreground_threshold: i32,
+    background_threshold: i32,
+    erode_size: i32,
+) -> GrayImage {
+    let (width, height) = mask.dimensions();
+    if width == 0 || height == 0 {
+        return GrayImage::new(width, height);
+    }
+    let foreground_mask = GrayImage::from_fn(width, height, |x, y| {
+        Luma([u8::from(i32::from(mask.get_pixel(x, y)[0]) > foreground_threshold) * 255])
+    });
+    let background_mask = GrayImage::from_fn(width, height, |x, y| {
+        Luma([u8::from(i32::from(mask.get_pixel(x, y)[0]) < background_threshold) * 255])
+    });
+    let structure = if erode_size > 0 {
+        ErodeStructure::Square(erode_size as usize)
+    } else {
+        ErodeStructure::Cross
+    };
+    let fg = binary_erosion_reference(&foreground_mask, structure, false);
+    let bg = binary_erosion_reference(&background_mask, structure, true);
+    GrayImage::from_fn(width, height, |x, y| {
+        let fg_value = fg.get_pixel(x, y)[0];
+        let bg_value = bg.get_pixel(x, y)[0];
+        if bg_value != 0 {
+            Luma([0])
+        } else if fg_value != 0 {
+            Luma([255])
+        } else {
+            Luma([128])
+        }
+    })
+}
+
+struct TestRng {
+    state: u64,
+}
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_u8(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+}
+
+#[test]
+fn binary_erosion_matches_reference_for_random_masks_and_structures() {
+    let mut rng = TestRng::new(0xE20510);
+    let dimensions = [
+        (0, 0),
+        (0, 4),
+        (4, 0),
+        (1, 1),
+        (1, 9),
+        (9, 1),
+        (3, 5),
+        (5, 7),
+        (8, 6),
+    ];
+    let structures = [
+        ErodeStructure::Cross,
+        ErodeStructure::Square(0),
+        ErodeStructure::Square(1),
+        ErodeStructure::Square(2),
+        ErodeStructure::Square(3),
+        ErodeStructure::Square(4),
+        ErodeStructure::Square(5),
+        ErodeStructure::Square(7),
+        ErodeStructure::Square(8),
+        ErodeStructure::Square(12),
+    ];
+    for &(width, height) in &dimensions {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize);
+        for _ in 0..width as usize * height as usize {
+            // Mix sparse and dense binary patterns with arbitrary nonzero values.
+            let value = rng.next_u8();
+            pixels.push(if value & 1 != 0 { value.max(1) } else { 0 });
+        }
+        let mask = gray(width, height, &pixels);
+        for structure in structures {
+            for border_value in [false, true] {
+                let actual = binary_erosion(&mask, structure, border_value);
+                let expected = binary_erosion_reference(&mask, structure, border_value);
+                assert_gray_eq(&actual, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn binary_erosion_huge_square_is_safe_and_matches_semantics() {
+    let mut rng = TestRng::new(0xB16B00B5);
+    let width = 9u32;
+    let height = 7u32;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for _ in 0..width * height {
+        pixels.push(if rng.next_u8() & 1 != 0 { 255 } else { 0 });
+    }
+    let mask = gray(width, height, &pixels);
+
+    // A footprint larger than the image always reaches out of bounds.
+    let eroded_false = binary_erosion(&mask, ErodeStructure::Square(usize::MAX), false);
+    assert!(eroded_false.as_raw().iter().all(|&value| value == 0));
+
+    // With border_value=true the out-of-bounds area is foreground, so the
+    // result is the AND of the whole image.
+    let eroded_true = binary_erosion(&mask, ErodeStructure::Square(usize::MAX), true);
+    let expected = if pixels.iter().all(|&value| value != 0) {
+        255
+    } else {
+        0
+    };
+    assert!(eroded_true.as_raw().iter().all(|&value| value == expected));
+
+    // A huge size must not allocate size*size offsets or panic.
+    let white = gray(4, 4, &[255; 16]);
+    let huge = binary_erosion(&white, ErodeStructure::Square(usize::MAX), true);
+    assert!(huge.as_raw().iter().all(|&value| value == 255));
+    let huge_black = binary_erosion(
+        &gray(4, 4, &[0; 16]),
+        ErodeStructure::Square(usize::MAX),
+        true,
+    );
+    assert!(huge_black.as_raw().iter().all(|&value| value == 0));
+}
+
+#[test]
+fn trimap_matches_reference_for_random_masks_and_erode_sizes() {
+    let mut rng = TestRng::new(0x712A9);
+    let dimensions = [(0, 0), (1, 1), (3, 5), (6, 4), (10, 10)];
+    let erode_sizes = [-5, 0, 1, 2, 3, 4, 5, 9];
+    let thresholds = [(240, 10), (100, 200), (-1, 256), (255, 0), (128, 128)];
+    for &(width, height) in &dimensions {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize);
+        for _ in 0..width as usize * height as usize {
+            pixels.push(rng.next_u8());
+        }
+        let mask = gray(width, height, &pixels);
+        for &(foreground_threshold, background_threshold) in &thresholds {
+            for erode_size in erode_sizes {
+                let actual = trimap_from_mask(
+                    &mask,
+                    foreground_threshold,
+                    background_threshold,
+                    erode_size,
+                );
+                let expected = trimap_from_mask_reference(
+                    &mask,
+                    foreground_threshold,
+                    background_threshold,
+                    erode_size,
+                );
+                assert_gray_eq(&actual, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_erode_size_on_64x64_is_fast() {
+    use std::time::{Duration, Instant};
+
+    let mut mask = GrayImage::new(64, 64);
+    for y in 0..64 {
+        for x in 0..64 {
+            mask.put_pixel(x, y, Luma([if x < 32 { 255 } else { 0 }]));
+        }
+    }
+    let started = Instant::now();
+    let eroded = binary_erosion(&mask, ErodeStructure::Square(255), false);
+    let trimap = trimap_from_mask(&mask, 240, 10, 255);
+    let elapsed = started.elapsed();
+    assert!(eroded.as_raw().iter().all(|&value| value == 0));
+    assert!(trimap.as_raw().iter().all(|&value| value == 128));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "large erosion took {elapsed:?}"
+    );
+}
