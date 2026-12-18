@@ -1,6 +1,6 @@
 //! Cutout and compositing operations applied after mask prediction.
 
-use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
+use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
 
 use crate::error::{RembgError, Result};
 use crate::image_ops::to_rgb8;
@@ -16,28 +16,104 @@ fn mask_value(mask: &Mask, x: u32, y: u32) -> u8 {
     mask.get_pixel(x.min(mask.width() - 1), y.min(mask.height() - 1))[0]
 }
 
+fn mask_matches_image(mask: &Mask, width: u32, height: u32) -> bool {
+    mask.width() == width && mask.height() == height
+}
+
+fn rgba_from_raw(width: u32, height: u32, raw: Vec<u8>) -> RgbaImage {
+    RgbaImage::from_raw(width, height, raw).unwrap_or_else(|| RgbaImage::new(width, height))
+}
+
+fn scale_by_mask_channel(channel: u8, mask: u32) -> u8 {
+    ((u32::from(channel) * mask + 127) / 255) as u8
+}
+
 /// Perform a simple cutout: multiply the RGBA image by the mask.
 ///
 /// This mirrors `Image.composite(img, Image.new("RGBA", img.size, 0), mask)`:
 /// all four channels, including alpha, are scaled by `mask / 255` with Pillow's
 /// integer rounding.
 pub fn naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let src = img.to_rgba8();
-    let (w, h) = (src.width(), src.height());
-    let mut out = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let p = src.get_pixel(x, y);
-            let m = u32::from(mask_value(mask, x, y));
-            let scale = |c: u8| -> u8 { ((u32::from(c) * m + 127) / 255) as u8 };
-            out.put_pixel(
-                x,
-                y,
-                Rgba([scale(p[0]), scale(p[1]), scale(p[2]), scale(p[3])]),
-            );
+    let (width, height) = (img.width(), img.height());
+    let pixel_count = (width as usize) * (height as usize);
+    let mask_matches = mask_matches_image(mask, width, height);
+
+    if let Some(rgb) = img.as_rgb8()
+        && mask_matches
+    {
+        let mut out = vec![0u8; pixel_count * 4];
+        let mask_raw = mask.as_raw();
+        for ((dst, src), &m) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgb.as_raw().as_chunks::<3>().0.iter())
+            .zip(mask_raw.iter())
+        {
+            let m = u32::from(m);
+            dst[0] = scale_by_mask_channel(src[0], m);
+            dst[1] = scale_by_mask_channel(src[1], m);
+            dst[2] = scale_by_mask_channel(src[2], m);
+            // scale(255) is exactly m for every m in 0..=255.
+            dst[3] = m as u8;
+        }
+        return rgba_from_raw(width, height, out);
+    }
+
+    let converted;
+    let rgba = if let Some(rgba) = img.as_rgba8() {
+        rgba
+    } else {
+        converted = img.to_rgba8();
+        &converted
+    };
+    let mut out = vec![0u8; pixel_count * 4];
+    let src_raw = rgba.as_raw();
+    if mask_matches {
+        let mask_raw = mask.as_raw();
+        for ((dst, src), &m) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_raw.as_chunks::<4>().0.iter())
+            .zip(mask_raw.iter())
+        {
+            let m = u32::from(m);
+            dst[0] = scale_by_mask_channel(src[0], m);
+            dst[1] = scale_by_mask_channel(src[1], m);
+            dst[2] = scale_by_mask_channel(src[2], m);
+            dst[3] = scale_by_mask_channel(src[3], m);
+        }
+    } else {
+        let mask_width = mask.width();
+        let mask_height = mask.height();
+        let mask_empty = mask_width == 0 || mask_height == 0;
+        let mask_raw = mask.as_raw();
+        let row_len = width as usize;
+        for y in 0..height {
+            let my = if mask_empty {
+                0
+            } else {
+                y.min(mask_height - 1)
+            };
+            for x in 0..width {
+                let m = if mask_empty {
+                    0
+                } else {
+                    let mx = x.min(mask_width - 1);
+                    u32::from(mask_raw[(my as usize) * (mask_width as usize) + (mx as usize)])
+                };
+                let pixel = (y as usize) * row_len + (x as usize);
+                let src = &src_raw[pixel * 4..pixel * 4 + 4];
+                let dst = &mut out[pixel * 4..pixel * 4 + 4];
+                dst[0] = scale_by_mask_channel(src[0], m);
+                dst[1] = scale_by_mask_channel(src[1], m);
+                dst[2] = scale_by_mask_channel(src[2], m);
+                dst[3] = scale_by_mask_channel(src[3], m);
+            }
         }
     }
-    out
+    rgba_from_raw(width, height, out)
 }
 
 /// Apply the mask as the alpha channel without modifying the input image.
@@ -45,11 +121,81 @@ pub fn naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
 /// The input is converted to RGBA (so grayscale, palette and 1-bit inputs work)
 /// and the mask replaces the alpha channel.
 pub fn putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let mut out = img.to_rgba8();
-    let (w, h) = (out.width(), out.height());
-    for y in 0..h {
-        for x in 0..w {
-            out.get_pixel_mut(x, y)[3] = mask_value(mask, x, y);
+    let (width, height) = (img.width(), img.height());
+    let pixel_count = (width as usize) * (height as usize);
+    let mask_matches = mask_matches_image(mask, width, height);
+
+    if mask_matches {
+        let mask_raw = mask.as_raw();
+        if let Some(rgb) = img.as_rgb8() {
+            let mut out = vec![0u8; pixel_count * 4];
+            for ((dst, src), &m) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgb.as_raw().as_chunks::<3>().0.iter())
+                .zip(mask_raw.iter())
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = m;
+            }
+            return rgba_from_raw(width, height, out);
+        }
+        if let Some(gray) = img.as_luma8() {
+            let mut out = vec![0u8; pixel_count * 4];
+            for ((dst, &g), &m) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(gray.as_raw().iter())
+                .zip(mask_raw.iter())
+            {
+                dst[0] = g;
+                dst[1] = g;
+                dst[2] = g;
+                dst[3] = m;
+            }
+            return rgba_from_raw(width, height, out);
+        }
+        if let Some(gray_alpha) = img.as_luma_alpha8() {
+            let mut out = vec![0u8; pixel_count * 4];
+            for ((dst, src), &m) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(gray_alpha.as_raw().as_chunks::<2>().0.iter())
+                .zip(mask_raw.iter())
+            {
+                let g = src[0];
+                dst[0] = g;
+                dst[1] = g;
+                dst[2] = g;
+                dst[3] = m;
+            }
+            return rgba_from_raw(width, height, out);
+        }
+    }
+
+    let mut out = if let Some(rgba) = img.as_rgba8() {
+        rgba.clone()
+    } else {
+        img.to_rgba8()
+    };
+    if mask_matches {
+        let mask_raw = mask.as_raw();
+        let raw: &mut [u8] = out.as_mut();
+        for (dst, &m) in raw.as_chunks_mut::<4>().0.iter_mut().zip(mask_raw.iter()) {
+            dst[3] = m;
+        }
+    } else {
+        let raw: &mut [u8] = out.as_mut();
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4 + 3;
+                raw[idx] = mask_value(mask, x, y);
+            }
         }
     }
     out
@@ -60,35 +206,58 @@ pub fn putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
 /// The alpha channel is copied from the mask unchanged; only RGB values are
 /// decontaminated using multilevel foreground estimation.
 pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let rgb = to_rgb8(img);
-    let (w, h) = (rgb.width(), rgb.height());
-    let mut alpha = vec![0.0f32; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let m = mask_value(mask, x, y);
-            alpha[(y * w + x) as usize] = f32::from(m) / 255.0;
+    let converted_rgb;
+    let rgb = if let Some(rgb) = img.as_rgb8() {
+        rgb
+    } else {
+        converted_rgb = to_rgb8(img);
+        &converted_rgb
+    };
+    let (width, height) = (rgb.width(), rgb.height());
+    let pixel_count = (width as usize) * (height as usize);
+    let mask_matches = mask_matches_image(mask, width, height);
+
+    let mut alpha = Vec::with_capacity(pixel_count);
+    if mask_matches {
+        alpha.extend(mask.as_raw().iter().map(|&m| f32::from(m) / 255.0));
+    } else {
+        for y in 0..height {
+            for x in 0..width {
+                alpha.push(f32::from(mask_value(mask, x, y)) / 255.0);
+            }
         }
     }
-    let foreground = estimate_foreground_ml(&rgb, &alpha);
-    let mut out = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) as usize;
-            let fg = foreground[i];
-            let a = mask_value(mask, x, y);
-            out.put_pixel(
-                x,
-                y,
-                Rgba([
-                    (fg[0].clamp(0.0, 1.0) * 255.0) as u8,
-                    (fg[1].clamp(0.0, 1.0) * 255.0) as u8,
-                    (fg[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    a,
-                ]),
-            );
+    let foreground = estimate_foreground_ml(rgb, &alpha);
+
+    let mut out = vec![0u8; pixel_count * 4];
+    if mask_matches {
+        let mask_raw = mask.as_raw();
+        for ((dst, fg), &a) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(foreground.iter())
+            .zip(mask_raw.iter())
+        {
+            dst[0] = (fg[0].clamp(0.0, 1.0) * 255.0) as u8;
+            dst[1] = (fg[1].clamp(0.0, 1.0) * 255.0) as u8;
+            dst[2] = (fg[2].clamp(0.0, 1.0) * 255.0) as u8;
+            dst[3] = a;
+        }
+    } else {
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = (y as usize) * (width as usize) + (x as usize);
+                let fg = foreground[pixel];
+                let dst = &mut out[pixel * 4..pixel * 4 + 4];
+                dst[0] = (fg[0].clamp(0.0, 1.0) * 255.0) as u8;
+                dst[1] = (fg[1].clamp(0.0, 1.0) * 255.0) as u8;
+                dst[2] = (fg[2].clamp(0.0, 1.0) * 255.0) as u8;
+                dst[3] = mask_value(mask, x, y);
+            }
         }
     }
-    out
+    rgba_from_raw(width, height, out)
 }
 
 /// Closed-form alpha matting cutout.
@@ -102,49 +271,53 @@ pub fn alpha_matting_cutout(
     background_threshold: i32,
     erode_structure_size: i32,
 ) -> Result<RgbaImage> {
-    let rgb: RgbImage = to_rgb8(img);
-    let (w, h) = (rgb.width(), rgb.height());
+    let converted_rgb;
+    let rgb = if let Some(rgb) = img.as_rgb8() {
+        rgb
+    } else {
+        converted_rgb = to_rgb8(img);
+        &converted_rgb
+    };
+    let (width, height) = (rgb.width(), rgb.height());
 
     // Normalize the mask to the image size defensively; sessions normally
     // return a mask matching the image.
-    let mask = if mask.width() == w && mask.height() == h {
-        mask.clone()
+    let resized_mask;
+    let mask = if mask.width() == width && mask.height() == height {
+        mask
     } else {
-        crate::image_ops::resize_mask_lanczos(mask, w, h)
+        resized_mask = crate::image_ops::resize_mask_lanczos(mask, width, height);
+        &resized_mask
     };
 
     let trimap = trimap_from_mask(
-        &mask,
+        mask,
         foreground_threshold,
         background_threshold,
         erode_structure_size,
     );
-    let alpha = estimate_alpha_cf(&rgb, &trimap)?;
-    if alpha.len() != (w * h) as usize {
+    let alpha = estimate_alpha_cf(rgb, &trimap)?;
+    let pixel_count = (width as usize) * (height as usize);
+    if alpha.len() != pixel_count {
         return Err(RembgError::Matting(
             "alpha solver returned the wrong number of pixels".into(),
         ));
     }
-    let foreground = estimate_foreground_ml(&rgb, &alpha);
-    let mut out = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) as usize;
-            let fg = foreground[i];
-            let a = alpha[i];
-            out.put_pixel(
-                x,
-                y,
-                Rgba([
-                    (fg[0].clamp(0.0, 1.0) * 255.0) as u8,
-                    (fg[1].clamp(0.0, 1.0) * 255.0) as u8,
-                    (fg[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    (a.clamp(0.0, 1.0) * 255.0) as u8,
-                ]),
-            );
-        }
+    let foreground = estimate_foreground_ml(rgb, &alpha);
+    let mut out = vec![0u8; pixel_count * 4];
+    for ((dst, fg), &a) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(foreground.iter())
+        .zip(alpha.iter())
+    {
+        dst[0] = (fg[0].clamp(0.0, 1.0) * 255.0) as u8;
+        dst[1] = (fg[1].clamp(0.0, 1.0) * 255.0) as u8;
+        dst[2] = (fg[2].clamp(0.0, 1.0) * 255.0) as u8;
+        dst[3] = (a.clamp(0.0, 1.0) * 255.0) as u8;
     }
-    Ok(out)
+    Ok(rgba_from_raw(width, height, out))
 }
 
 /// Pillow's `SHIFTFORDIV255` helper used by `ImagingAlphaComposite`.
@@ -152,46 +325,49 @@ fn shift_for_div255(value: u32) -> u32 {
     ((value >> 8) + value) >> 8
 }
 
+/// Composite an RGBA image over a solid RGBA background in place, matching
+/// Pillow's `Image.alpha_composite(background, img)` bit-for-bit (integer
+/// fixed-point math with 7 precision bits).
+pub(crate) fn apply_background_color_in_place(img: &mut RgbaImage, color: [u8; 4]) {
+    let da = u32::from(color[3]);
+    let mut coef1 = [0u32; 256];
+    let mut coef2 = [0u32; 256];
+    let mut out_a = [0u8; 256];
+    for sa in 1..=255u32 {
+        let blend = da * (255 - sa);
+        let outa255 = sa * 255 + blend;
+        let c1 = sa * 255 * 255 * 128 / outa255;
+        let index = sa as usize;
+        coef1[index] = c1;
+        coef2[index] = 255 * 128 - c1;
+        out_a[index] = shift_for_div255(outa255 + 0x80) as u8;
+    }
+
+    let d0 = u32::from(color[0]);
+    let d1 = u32::from(color[1]);
+    let d2 = u32::from(color[2]);
+    let raw: &mut [u8] = img.as_mut();
+    for px in raw.as_chunks_mut::<4>().0.iter_mut() {
+        let sa = usize::from(px[3]);
+        if sa == 0 {
+            px.copy_from_slice(&color);
+            continue;
+        }
+        let c1 = coef1[sa];
+        let c2 = coef2[sa];
+        px[0] = (shift_for_div255(u32::from(px[0]) * c1 + d0 * c2 + (0x80 << 7)) >> 7) as u8;
+        px[1] = (shift_for_div255(u32::from(px[1]) * c1 + d1 * c2 + (0x80 << 7)) >> 7) as u8;
+        px[2] = (shift_for_div255(u32::from(px[2]) * c1 + d2 * c2 + (0x80 << 7)) >> 7) as u8;
+        px[3] = out_a[sa];
+    }
+}
+
 /// Composite an RGBA image over a solid RGBA background, matching Pillow's
 /// `Image.alpha_composite(background, img)` bit-for-bit (integer fixed-point
 /// math with 7 precision bits).
 pub fn apply_background_color(img: &RgbaImage, color: [u8; 4]) -> RgbaImage {
-    let (w, h) = (img.width(), img.height());
-    let mut out = RgbaImage::new(w, h);
-    let da = u32::from(color[3]);
-    for y in 0..h {
-        for x in 0..w {
-            let src = img.get_pixel(x, y);
-            let sa = u32::from(src[3]);
-            if sa == 0 {
-                out.put_pixel(x, y, Rgba(color));
-                continue;
-            }
-            let blend = da * (255 - sa);
-            let outa255 = sa * 255 + blend;
-            if outa255 == 0 {
-                out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
-                continue;
-            }
-            let coef1 = sa * 255 * 255 * 128 / outa255;
-            let coef2 = 255 * 128 - coef1;
-            let channel = |s: u8, d: u8| -> u8 {
-                (shift_for_div255(u32::from(s) * coef1 + u32::from(d) * coef2 + (0x80 << 7)) >> 7)
-                    as u8
-            };
-            let out_a = shift_for_div255(outa255 + 0x80) as u8;
-            out.put_pixel(
-                x,
-                y,
-                Rgba([
-                    channel(src[0], color[0]),
-                    channel(src[1], color[1]),
-                    channel(src[2], color[2]),
-                    out_a,
-                ]),
-            );
-        }
-    }
+    let mut out = img.clone();
+    apply_background_color_in_place(&mut out, color);
     out
 }
 

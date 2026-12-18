@@ -108,11 +108,13 @@ impl BCommand {
                 break;
             }
 
-            let rgb = RgbImage::from_raw(width, height, buffer.clone())
+            let frame = std::mem::take(&mut buffer);
+            let rgb = RgbImage::from_raw(width, height, frame)
                 .ok_or_else(|| CliError::runtime("failed to build frame image"))?;
             let image = DynamicImage::ImageRgb8(rgb);
             let png = rembg_core::remove_to_png(&image, session.as_ref(), &remove_options)
                 .map_err(CliError::from)?;
+            buffer = image.into_rgb8().into_raw();
 
             if let Some(specifier) = &output_specifier {
                 let formatted =
