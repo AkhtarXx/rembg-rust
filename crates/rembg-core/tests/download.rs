@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use md5::{Digest, Md5};
 use rembg_core::RembgError;
-use rembg_core::download::{HashAlgorithm, file_hash, parse_hash, retrieve, ssl_ca_bundle_path};
+use rembg_core::download::{
+    HashAlgorithm, MAX_DOWNLOAD_BYTES, MAX_REDIRECTS, file_hash, parse_hash, retrieve,
+    retrieve_with_limit, ssl_ca_bundle_path,
+};
 use sha2::Sha256;
 
 const PAYLOAD_REPEAT: usize = 1000;
@@ -57,6 +60,8 @@ struct Route {
     status: u16,
     body: Vec<u8>,
     content_length: Option<usize>,
+    location: Option<String>,
+    omit_content_length: bool,
 }
 
 struct TestServer {
@@ -113,18 +118,50 @@ impl TestServer {
         format!("http://{}{}", self.addr, path)
     }
 
-    fn route(&self, path: &str, status: u16, body: &[u8], content_length: Option<usize>) {
+    fn insert_route(&self, path: &str, route: Route) {
         self.routes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                path.to_string(),
-                Route {
-                    status,
-                    body: body.to_vec(),
-                    content_length,
-                },
-            );
+            .insert(path.to_string(), route);
+    }
+
+    fn route(&self, path: &str, status: u16, body: &[u8], content_length: Option<usize>) {
+        self.insert_route(
+            path,
+            Route {
+                status,
+                body: body.to_vec(),
+                content_length,
+                location: None,
+                omit_content_length: false,
+            },
+        );
+    }
+
+    fn redirect(&self, path: &str, location: &str) {
+        self.insert_route(
+            path,
+            Route {
+                status: 302,
+                body: Vec::new(),
+                content_length: Some(0),
+                location: Some(location.to_string()),
+                omit_content_length: false,
+            },
+        );
+    }
+
+    fn route_without_content_length(&self, path: &str, body: &[u8]) {
+        self.insert_route(
+            path,
+            Route {
+                status: 200,
+                body: body.to_vec(),
+                content_length: None,
+                location: None,
+                omit_content_length: true,
+            },
+        );
     }
 
     fn hits(&self) -> Vec<String> {
@@ -198,19 +235,26 @@ fn handle_connection(
             status: 404,
             body: b"missing".to_vec(),
             content_length: None,
+            location: None,
+            omit_content_length: false,
         });
 
     let reason = match route.status {
         200 => "OK",
+        302 => "Found",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "Status",
     };
-    let length = route.content_length.unwrap_or(route.body.len());
-    let header = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
-        route.status
-    );
+    let mut header = format!("HTTP/1.1 {} {reason}\r\n", route.status);
+    if let Some(location) = &route.location {
+        header.push_str(&format!("Location: {location}\r\n"));
+    }
+    if !route.omit_content_length {
+        let length = route.content_length.unwrap_or(route.body.len());
+        header.push_str(&format!("Content-Length: {length}\r\n"));
+    }
+    header.push_str("Connection: close\r\n\r\n");
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&route.body);
     let _ = stream.flush();
@@ -570,6 +614,213 @@ fn filename_traversal_is_rejected() {
             "no directory should be created for '{fname}'"
         );
     }
+}
+
+#[test]
+fn non_loopback_http_and_other_schemes_are_rejected() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().expect("create temp dir");
+
+    let cases = [
+        ("http://example.com/m.onnx", "loopback"),
+        ("http://192.168.1.10/m.onnx", "loopback"),
+        ("file:///etc/passwd", "scheme"),
+        ("ftp://example.com/m.onnx", "scheme"),
+    ];
+
+    for (index, (url, expected)) in cases.iter().enumerate() {
+        let dir = temp.path().join(format!("d{index}"));
+        let err = retrieve(url, None, "m.onnx", &dir, false)
+            .expect_err("unsafe URL scheme should be rejected");
+        match err {
+            RembgError::Download(message) => {
+                assert!(
+                    message.contains(expected),
+                    "unexpected message for {url}: {message}"
+                );
+            }
+            other => panic!("expected Download error for {url}, got {other:?}"),
+        }
+        assert!(
+            !dir.exists(),
+            "no directory should be created for rejected URL {url}"
+        );
+    }
+}
+
+#[test]
+fn redirects_within_limit_are_followed() {
+    let _guard = env_lock();
+    let data = payload();
+    let server = TestServer::start();
+    server.route("/final", 200, &data, None);
+    for index in (0..MAX_REDIRECTS).rev() {
+        let target = if index + 1 == MAX_REDIRECTS {
+            "/final".to_string()
+        } else {
+            format!("/r{}", index + 1)
+        };
+        server.redirect(&format!("/r{index}"), &target);
+    }
+    let temp = tempfile::tempdir().expect("create temp dir");
+
+    let target = retrieve(
+        &server.url("/r0"),
+        Some(&format!("sha256:{}", sha256_hex(&data))),
+        "m.onnx",
+        temp.path(),
+        false,
+    )
+    .expect("redirect chain at the limit should succeed");
+
+    assert_eq!(std::fs::read(&target).expect("read target"), data);
+    let hits = server.hits();
+    assert_eq!(hits.len(), MAX_REDIRECTS + 1);
+    assert_eq!(hits.last().map(String::as_str), Some("/final"));
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn redirects_beyond_limit_are_rejected() {
+    let _guard = env_lock();
+    let data = payload();
+    let server = TestServer::start();
+    server.route("/final", 200, &data, None);
+    for index in (0..=MAX_REDIRECTS).rev() {
+        let target = if index + 1 > MAX_REDIRECTS {
+            "/final".to_string()
+        } else {
+            format!("/r{}", index + 1)
+        };
+        server.redirect(&format!("/r{index}"), &target);
+    }
+    let temp = tempfile::tempdir().expect("create temp dir");
+
+    let err = retrieve(&server.url("/r0"), None, "m.onnx", temp.path(), false)
+        .expect_err("redirect chain over the limit should fail");
+
+    match err {
+        RembgError::Download(message) => {
+            assert!(
+                message.contains("too many redirects"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected Download error, got {other:?}"),
+    }
+    assert!(!temp.path().join("m.onnx").exists());
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn redirect_to_non_loopback_http_is_rejected() {
+    let _guard = env_lock();
+    let server = TestServer::start();
+    server.redirect("/start", "http://example.com/m.onnx");
+    let temp = tempfile::tempdir().expect("create temp dir");
+
+    let err = retrieve(&server.url("/start"), None, "m.onnx", temp.path(), false)
+        .expect_err("redirect to insecure non-loopback HTTP should fail");
+
+    match err {
+        RembgError::Download(message) => {
+            assert!(
+                message.contains("loopback") || message.contains("redirect"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected Download error, got {other:?}"),
+    }
+    assert_eq!(server.hits(), vec!["/start".to_string()]);
+    assert!(!temp.path().join("m.onnx").exists());
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn content_length_over_limit_is_rejected() {
+    let _guard = env_lock();
+    let data = payload();
+    let server = TestServer::start();
+    server.route("/m.onnx", 200, &data, None);
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let limit = data.len() as u64 - 1;
+
+    let err = retrieve_with_limit(
+        &server.url("/m.onnx"),
+        None,
+        "m.onnx",
+        temp.path(),
+        false,
+        limit,
+    )
+    .expect_err("Content-Length over limit should fail");
+
+    match err {
+        RembgError::Download(message) => {
+            assert!(message.contains("Content-Length"), "{message}");
+            assert!(message.contains(&limit.to_string()), "{message}");
+        }
+        other => panic!("expected Download error, got {other:?}"),
+    }
+    assert!(!temp.path().join("m.onnx").exists());
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn streaming_download_over_limit_is_rejected() {
+    let _guard = env_lock();
+    let data = payload();
+    let server = TestServer::start();
+    server.route_without_content_length("/m.onnx", &data);
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let limit = data.len() as u64 - 1;
+
+    let err = retrieve_with_limit(
+        &server.url("/m.onnx"),
+        None,
+        "m.onnx",
+        temp.path(),
+        false,
+        limit,
+    )
+    .expect_err("streamed body over limit should fail");
+
+    match err {
+        RembgError::Download(message) => {
+            assert!(message.contains("maximum size"), "{message}");
+            assert!(message.contains(&limit.to_string()), "{message}");
+        }
+        other => panic!("expected Download error, got {other:?}"),
+    }
+    assert!(!temp.path().join("m.onnx").exists());
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn download_at_exact_limit_succeeds() {
+    let _guard = env_lock();
+    let data = payload();
+    let server = TestServer::start();
+    server.route("/m.onnx", 200, &data, None);
+    let temp = tempfile::tempdir().expect("create temp dir");
+
+    let target = retrieve_with_limit(
+        &server.url("/m.onnx"),
+        None,
+        "m.onnx",
+        temp.path(),
+        false,
+        data.len() as u64,
+    )
+    .expect("download exactly at the limit should succeed");
+
+    assert_eq!(std::fs::read(&target).expect("read target"), data);
+    assert!(leftovers(temp.path()).is_empty());
+}
+
+#[test]
+fn default_download_limit_is_four_gibibytes() {
+    assert_eq!(MAX_DOWNLOAD_BYTES, 4 * 1024 * 1024 * 1024);
 }
 
 #[test]

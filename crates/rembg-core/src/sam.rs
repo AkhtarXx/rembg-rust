@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{DynamicImage, GrayImage, Luma, RgbImage};
@@ -108,6 +108,31 @@ pub fn known_hash(fname: &str) -> Option<&'static str> {
         .find_map(|&(name, hash)| (name == fname).then_some(hash))
 }
 
+/// Check whether `path` matches the expected `alg:digest` hash string.
+///
+/// Invalid hash specifications and unreadable files yield an error.
+pub fn file_matches_hash(path: &Path, expected_hash: &str) -> Result<bool> {
+    let spec = download::parse_hash(expected_hash)?;
+    let actual = download::file_hash(path, spec.algorithm)?;
+    Ok(actual == spec.digest)
+}
+
+/// Whether an existing SAM asset can be reused without downloading it again.
+///
+/// When checksum verification is enabled the file must match its pinned digest
+/// from [`SAM_CHECKSUMS`]; a missing, unreadable, or mismatched file returns
+/// `false` so the caller re-downloads it. When `MODEL_CHECKSUM_DISABLED` is set
+/// any regular file is accepted, matching the historical behavior.
+pub fn verify_existing_file(fname: &str, path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(expected) = known_hash(fname) else {
+        return true;
+    };
+    file_matches_hash(path, expected).unwrap_or(false)
+}
+
 /// Validate `sam_model` before any filesystem or network work happens.
 fn validate_sam_model(model_name: &str) -> Result<()> {
     if SAM_MODELS.contains(&model_name) {
@@ -134,18 +159,22 @@ pub fn download_models(options: &SessionOptions) -> Result<(PathBuf, PathBuf)> {
         fname_decoder = format!("{model_name}.decoder.quant.onnx");
     }
 
-    let existing_encoder = paths::resolve_existing("sam", &fname_encoder);
-    let existing_decoder = paths::resolve_existing("sam", &fname_decoder);
+    let existing_encoder = paths::resolve_existing("sam", &fname_encoder)
+        .filter(|path| verify_existing_file(&fname_encoder, path));
+    let existing_decoder = paths::resolve_existing("sam", &fname_decoder)
+        .filter(|path| verify_existing_file(&fname_decoder, path));
 
     // The large encoder loads `encoder_data.bin` as a sidecar from its own
     // directory, so encoder and blob have to stay together. Only reuse a
-    // previous download when the whole set is present in one place.
+    // previous download when the whole set is present in one place. The
+    // sidecar is assembled from individually verified parts and has no pinned
+    // combined digest, so only its presence is checked here.
     if let (Some(encoder), Some(decoder)) = (existing_encoder, existing_decoder) {
         let encoder_dir = encoder.parent();
         let same_dir = encoder_dir == decoder.parent();
         let needs_blob = fname_encoder == VIT_H_ENCODER_FNAME;
         let blob_ok =
-            !needs_blob || encoder_dir.is_some_and(|dir| dir.join(VIT_H_SIDECAR_FNAME).exists());
+            !needs_blob || encoder_dir.is_some_and(|dir| dir.join(VIT_H_SIDECAR_FNAME).is_file());
         if same_dir && blob_ok {
             return Ok((encoder, decoder));
         }

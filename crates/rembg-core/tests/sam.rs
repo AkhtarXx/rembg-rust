@@ -1,11 +1,12 @@
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use image::{Rgb, RgbImage};
+use md5::{Digest, Md5};
 use rembg_core::error::RembgError;
 use rembg_core::sam::{
-    PromptMark, SAM_CHECKSUMS, SAM_MODELS, apply_coords, download_models, get_input_points,
-    get_preprocess_shape, invert_3x3, known_hash, validate_prompt, warp_affine_f64,
-    warp_affine_rgb,
+    PromptMark, SAM_CHECKSUMS, SAM_MODELS, apply_coords, download_models, file_matches_hash,
+    get_input_points, get_preprocess_shape, invert_3x3, known_hash, validate_prompt,
+    verify_existing_file, warp_affine_f64, warp_affine_rgb,
 };
 use rembg_core::session::SessionOptions;
 use serde_json::{Value, json};
@@ -140,6 +141,47 @@ fn known_hash_looks_up_pinned_digests() {
         }
     }
     assert_eq!(known_hash("not-a-sam-asset.onnx"), None);
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+#[test]
+fn file_matches_hash_accepts_matching_digest_and_rejects_mismatch() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let file = temp.path().join("asset.bin");
+    let data = b"sam checksum payload";
+    std::fs::write(&file, data).expect("write asset");
+
+    let matching = format!("md5:{}", md5_hex(data));
+    assert!(file_matches_hash(&file, &matching).expect("valid hash spec"));
+    let uppercase = format!("MD5:{}", md5_hex(data).to_uppercase());
+    assert!(file_matches_hash(&file, &uppercase).expect("uppercase hash spec"));
+
+    let mismatched = format!("md5:{}", "0".repeat(32));
+    assert!(!file_matches_hash(&file, &mismatched).expect("valid hash spec"));
+    assert!(file_matches_hash(&file, "md5:not-a-digest").is_err());
+}
+
+#[test]
+fn verify_existing_file_rejects_tampered_sam_asset() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let fname = "sam_vit_b_01ec64.encoder.onnx";
+    let file = temp.path().join(fname);
+    std::fs::write(&file, b"tampered encoder").expect("write asset");
+
+    if std::env::var_os("MODEL_CHECKSUM_DISABLED").is_some() {
+        assert!(verify_existing_file(fname, &file));
+    } else {
+        assert!(!verify_existing_file(fname, &file));
+    }
+    assert!(!verify_existing_file(
+        fname,
+        &temp.path().join("missing.onnx")
+    ));
 }
 
 // ---------------------------------------------------------------------------
