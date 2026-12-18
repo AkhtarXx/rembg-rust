@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="rembg-default-model" content="__DEFAULT_MODEL__">
+  <title>Rembg — Remove Background</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f6f8;
+      --card: #ffffff;
+      --text: #1c2430;
+      --muted: #5b6675;
+      --border: #d8dee7;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+      --drop: #eef4ff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141b;
+        --card: #171f2a;
+        --text: #e8eef6;
+        --muted: #9aa7b8;
+        --border: #2b3748;
+        --accent: #60a5fa;
+        --accent-hover: #3b82f6;
+        --danger: #fca5a5;
+        --danger-bg: #3b1515;
+        --drop: #16243a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 1.25rem 1.5rem 0.5rem;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    header h1 { margin: 0 0 0.25rem; font-size: 1.6rem; }
+    header p { margin: 0; color: var(--muted); }
+    header a { color: var(--accent); }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 1rem 1.5rem 2.5rem;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.1rem;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    }
+    .card h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      background: var(--drop);
+      text-align: center;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .dropzone.dragover {
+      border-color: var(--accent);
+    }
+    .dropzone input[type="file"] {
+      width: 100%;
+      margin: 0.5rem 0 0;
+    }
+    .preview-wrap, .output-wrap {
+      margin-top: 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.5rem;
+      background: repeating-conic-gradient(#d9d9d9 0% 25%, #ffffff 0% 50%) 50% / 16px 16px;
+      min-height: 90px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .preview-wrap img, .output-wrap img {
+      max-width: 100%;
+      max-height: 300px;
+      display: block;
+    }
+    .preview-wrap img[hidden], .output-wrap img[hidden] { display: none; }
+    .placeholder { color: var(--muted); font-size: 0.9rem; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.75rem 1rem;
+    }
+    .grid .full { grid-column: 1 / -1; }
+    label {
+      display: block;
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin-bottom: 0.25rem;
+    }
+    input[type="text"], select {
+      width: 100%;
+      padding: 0.45rem 0.55rem;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--card);
+      color: var(--text);
+      font: inherit;
+    }
+    input[type="range"] { width: 100%; }
+    .check {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      margin: 0.2rem 0;
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+    .check input { width: 1rem; height: 1rem; }
+    .checks {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.25rem 1rem;
+    }
+    .value {
+      float: right;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    button {
+      width: 100%;
+      margin-top: 1rem;
+      padding: 0.65rem 0.9rem;
+      border: 0;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #ffffff;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .error {
+      margin-top: 0.75rem;
+      padding: 0.6rem 0.75rem;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      color: var(--danger);
+      font-size: 0.9rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .error[hidden] { display: none; }
+    .muted { color: var(--muted); font-size: 0.85rem; margin-top: 0.5rem; }
+    code { font-size: 0.85em; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Rembg</h1>
+    <p>Remove the background from an image. <a href="/api">API documentation</a> · <a href="/openapi.json">OpenAPI schema</a></p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Input</h2>
+      <form id="upload-form" method="post" action="/api/remove" enctype="multipart/form-data">
+        <div class="dropzone" id="dropzone">
+          <div>Drag and drop an image here, or choose a file.</div>
+          <input type="file" id="file" name="file" accept="image/*" required>
+        </div>
+
+        <div class="preview-wrap" id="preview-wrap">
+          <span class="placeholder" id="preview-placeholder">Input preview</span>
+          <img id="preview" alt="Input preview" hidden>
+        </div>
+
+        <div class="grid" style="margin-top: 1rem;">
+          <div class="full">
+            <label for="model">Model</label>
+            <select id="model" name="model">
+              __MODEL_OPTIONS__
+            </select>
+          </div>
+
+          <div class="full">
+            <div class="checks">
+              <label class="check"><input type="checkbox" id="a" name="a"> Alpha matting</label>
+              <label class="check"><input type="checkbox" id="om" name="om"> Only mask</label>
+              <label class="check"><input type="checkbox" id="ppm" name="ppm"> Post process mask</label>
+              <label class="check"><input type="checkbox" id="dc" name="dc"> Decontaminate edges</label>
+              <label class="check"><input type="checkbox" id="vm" name="vm"> ViTMatte edge refinement</label>
+            </div>
+          </div>
+
+          <div>
+            <label for="af">Foreground threshold <span class="value" id="af-value">240</span></label>
+            <input type="range" id="af" name="af" min="0" max="255" value="240">
+          </div>
+          <div>
+            <label for="ab">Background threshold <span class="value" id="ab-value">10</span></label>
+            <input type="range" id="ab" name="ab" min="0" max="255" value="10">
+          </div>
+          <div>
+            <label for="ae">Erosion size <span class="value" id="ae-value">10</span></label>
+            <input type="range" id="ae" name="ae" min="0" max="255" value="10">
+          </div>
+
+          <div>
+            <label for="bgc">Background color</label>
+            <input type="text" id="bgc" name="bgc" placeholder="255,255,255 or 0,0,0,255">
+          </div>
+
+          <div class="full">
+            <label for="extras">Extras (JSON)</label>
+            <input type="text" id="extras" name="extras" placeholder='{"model_path": "..."}'>
+          </div>
+        </div>
+
+        <button type="submit" id="submit">Remove background</button>
+        <div class="error" id="error" role="alert" hidden></div>
+        <p class="muted">Uploads are sent to <code>POST /api/remove</code> with <code>bgc</code> and <code>extras</code> as query parameters.</p>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Output</h2>
+      <div class="output-wrap" id="output-wrap">
+        <span class="placeholder" id="output-placeholder">Result preview</span>
+        <img id="output" alt="Background removed output" hidden>
+      </div>
+      <p class="muted" id="status">Choose an image and press “Remove background”.</p>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const form = document.getElementById('upload-form');
+      const fileInput = document.getElementById('file');
+      const dropzone = document.getElementById('dropzone');
+      const preview = document.getElementById('preview');
+      const previewPlaceholder = document.getElementById('preview-placeholder');
+      const output = document.getElementById('output');
+      const outputPlaceholder = document.getElementById('output-placeholder');
+      const errorBox = document.getElementById('error');
+      const status = document.getElementById('status');
+      const submit = document.getElementById('submit');
+      let previewUrl = null;
+      let outputUrl = null;
+
+      function showError(message) {
+        errorBox.textContent = message;
+        errorBox.hidden = false;
+      }
+
+      function clearError() {
+        errorBox.textContent = '';
+        errorBox.hidden = true;
+      }
+
+      function setPreview(file) {
+        if (!file) {
+          preview.hidden = true;
+          preview.removeAttribute('src');
+          previewPlaceholder.hidden = false;
+          return;
+        }
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        previewUrl = URL.createObjectURL(file);
+        preview.src = previewUrl;
+        preview.hidden = false;
+        previewPlaceholder.hidden = true;
+      }
+
+      fileInput.addEventListener('change', function () {
+        clearError();
+        setPreview(fileInput.files && fileInput.files[0]);
+      });
+
+      ['dragenter', 'dragover'].forEach(function (name) {
+        dropzone.addEventListener(name, function (event) {
+          event.preventDefault();
+          dropzone.classList.add('dragover');
+        });
+      });
+
+      ['dragleave', 'drop'].forEach(function (name) {
+        dropzone.addEventListener(name, function (event) {
+          event.preventDefault();
+          dropzone.classList.remove('dragover');
+        });
+      });
+
+      dropzone.addEventListener('drop', function (event) {
+        const files = event.dataTransfer && event.dataTransfer.files;
+        if (files && files.length > 0) {
+          fileInput.files = files;
+          clearError();
+          setPreview(files[0]);
+        }
+      });
+
+      ['af', 'ab', 'ae'].forEach(function (id) {
+        const slider = document.getElementById(id);
+        const label = document.getElementById(id + '-value');
+        slider.addEventListener('input', function () {
+          label.textContent = slider.value;
+        });
+      });
+
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        clearError();
+
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) {
+          showError('Please choose an image file first.');
+          return;
+        }
+
+        const data = new FormData();
+        data.append('file', file, file.name);
+        data.append('model', document.getElementById('model').value);
+        data.append('a', document.getElementById('a').checked ? 'true' : 'false');
+        data.append('af', document.getElementById('af').value);
+        data.append('ab', document.getElementById('ab').value);
+        data.append('ae', document.getElementById('ae').value);
+        data.append('om', document.getElementById('om').checked ? 'true' : 'false');
+        data.append('ppm', document.getElementById('ppm').checked ? 'true' : 'false');
+        data.append('dc', document.getElementById('dc').checked ? 'true' : 'false');
+        data.append('vm', document.getElementById('vm').checked ? 'true' : 'false');
+
+        const query = new URLSearchParams();
+        const bgc = document.getElementById('bgc').value.trim();
+        const extras = document.getElementById('extras').value.trim();
+        if (bgc) query.set('bgc', bgc);
+        if (extras) query.set('extras', extras);
+        const url = '/api/remove' + (query.toString() ? '?' + query.toString() : '');
+
+        submit.disabled = true;
+        status.textContent = 'Processing…';
+        try {
+          const response = await fetch(url, { method: 'POST', body: data });
+          if (!response.ok) {
+            const text = await response.text();
+            let message = text || ('Request failed with status ' + response.status);
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && parsed.detail !== undefined) {
+                message = typeof parsed.detail === 'string'
+                  ? parsed.detail
+                  : JSON.stringify(parsed.detail);
+              }
+            } catch (_) {
+              // Plain-text error body.
+            }
+            showError(message);
+            status.textContent = 'Request failed.';
+            return;
+          }
+
+          const blob = await response.blob();
+          if (outputUrl) URL.revokeObjectURL(outputUrl);
+          outputUrl = URL.createObjectURL(blob);
+          output.src = outputUrl;
+          output.hidden = false;
+          outputPlaceholder.hidden = true;
+          status.textContent = 'Done.';
+        } catch (error) {
+          showError(String(error));
+          status.textContent = 'Request failed.';
+        } finally {
+          submit.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -387,16 +387,9 @@ pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<Path
             let target_dir = crate::paths::model_dir(model_name);
             std::fs::create_dir_all(&target_dir)?;
             let target = target_dir.join(fname);
-            let temp = target.with_extension("onnx.tmp");
-
-            if let Err(error) = crate::onnx_convert::convert_float_to_float16_file(&source, &temp) {
-                let _ = std::fs::remove_file(&temp);
-                return Err(error);
-            }
-            if let Err(error) = std::fs::rename(&temp, &target) {
-                let _ = std::fs::remove_file(&temp);
-                return Err(error.into());
-            }
+            // The converter writes a temporary file and persists it atomically,
+            // replacing any existing target without a fixed temp-name race.
+            crate::onnx_convert::convert_float_to_float16_file(&source, &target)?;
             return Ok(target);
         }
         _ => {}

@@ -60,13 +60,38 @@ pub fn convert_float_to_float16(input: &[u8]) -> Result<Vec<u8>> {
     Ok(model.encode_to_vec())
 }
 
+/// Convert to float16 after clamping to the safe range, matching
+/// `onnxconverter_common`'s clamping before casting so weights never become inf.
+fn to_f16(value: f32) -> half::f16 {
+    if !value.is_finite() {
+        return half::f16::from_f32(value);
+    }
+    let mut clamped = value.clamp(-10_000.0, 10_000.0);
+    if clamped != 0.0 && clamped.abs() < 1e-7 {
+        clamped = clamped.signum() * 1e-7;
+    }
+    half::f16::from_f32(clamped)
+}
+
 fn convert_graph(graph: &mut GraphProto) -> Result<()> {
     convert_graph_internal(graph)?;
 
+    // In IR <= 3 an initializer may also appear in graph.input; it has already
+    // been converted to FLOAT16, so it must not get an input Cast.
+    let initializer_names: HashSet<String> = graph
+        .initializer
+        .iter()
+        .filter(|tensor| !tensor.name.is_empty())
+        .map(|tensor| tensor.name.clone())
+        .collect();
     let float_inputs: Vec<String> = graph
         .input
         .iter()
-        .filter(|info| !info.name.is_empty() && is_float_value_info(info))
+        .filter(|info| {
+            !info.name.is_empty()
+                && is_float_value_info(info)
+                && !initializer_names.contains(&info.name)
+        })
         .map(|info| info.name.clone())
         .collect();
     let float_outputs: Vec<String> = graph
@@ -140,12 +165,6 @@ fn convert_graph(graph: &mut GraphProto) -> Result<()> {
 
     // Rename the internal producer of each FLOAT graph output to FLOAT16 and
     // cast it back to FLOAT under the original output name.
-    let initializer_names: HashSet<String> = graph
-        .initializer
-        .iter()
-        .filter(|tensor| !tensor.name.is_empty())
-        .map(|tensor| tensor.name.clone())
-        .collect();
     let mut output_casts = Vec::new();
     for name in &float_outputs {
         let mut producer = None;
@@ -258,14 +277,14 @@ fn convert_node(node: &mut NodeProto) -> Result<()> {
             attr.t = Some(TensorProto {
                 dims: Vec::new(),
                 data_type: FLOAT16,
-                raw_data: half::f16::from_f32(value).to_le_bytes().to_vec(),
+                raw_data: to_f16(value).to_le_bytes().to_vec(),
                 ..Default::default()
             });
         } else if is_constant && attr.name == "value_floats" {
             let values = std::mem::take(&mut attr.floats);
             let mut raw_data = Vec::with_capacity(values.len() * 2);
             for value in &values {
-                raw_data.extend_from_slice(&half::f16::from_f32(*value).to_le_bytes());
+                raw_data.extend_from_slice(&to_f16(*value).to_le_bytes());
             }
             attr.name = "value".to_owned();
             attr.r#type = ATTR_TENSOR;
@@ -323,7 +342,7 @@ fn convert_tensor(tensor: &mut TensorProto) -> Result<()> {
         let mut converted = Vec::with_capacity(raw.len() / 2);
         for chunk in raw.chunks_exact(4) {
             let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            converted.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+            converted.extend_from_slice(&to_f16(value).to_le_bytes());
         }
         tensor.raw_data = converted;
         tensor.float_data.clear();
@@ -331,7 +350,7 @@ fn convert_tensor(tensor: &mut TensorProto) -> Result<()> {
         let values = std::mem::take(&mut tensor.float_data);
         let mut converted = Vec::with_capacity(values.len() * 2);
         for value in values {
-            converted.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+            converted.extend_from_slice(&to_f16(value).to_le_bytes());
         }
         tensor.raw_data = converted;
     }

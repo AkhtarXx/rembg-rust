@@ -14,7 +14,7 @@ pub type Mask = GrayImage;
 ///
 /// The fields mirror the kwargs accepted by the Python implementation. Unknown
 /// keys are rejected by [`crate::extras::parse_extras`] before they get here.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SessionOptions {
     /// Path to a custom ONNX model. Must live under the rembg model directories.
     pub model_path: Option<PathBuf>,
@@ -34,6 +34,26 @@ pub struct SessionOptions {
     pub poll_timeout: Option<f64>,
     /// Inference threads (falls back to `OMP_NUM_THREADS`).
     pub threads: Option<usize>,
+}
+
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionOptions")
+            .field("model_path", &self.model_path)
+            .field("providers", &self.providers)
+            .field("sam_model", &self.sam_model)
+            .field("sam_quant", &self.sam_quant)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("poll_timeout", &self.poll_timeout)
+            .field("threads", &self.threads)
+            .finish()
+    }
 }
 
 /// Per-prediction options that do not affect which session is built.

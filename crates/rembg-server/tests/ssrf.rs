@@ -130,6 +130,23 @@ fn additional_non_global_ipv4_ranges_are_blocked() {
 }
 
 #[test]
+fn reserved_and_ipv4_compatible_ipv6_ranges_are_blocked() {
+    for addr in [
+        "::7f00:1",       // IPv4-compatible 127.0.0.1
+        "::a00:1",        // IPv4-compatible 10.0.0.1
+        "64:ff9b:1::1",   // RFC 8215 local-use NAT64
+        "5f00::1",        // unallocated
+        "200::1",         // unallocated
+        "400::1",         // unallocated
+        "1000::1",        // unallocated
+        "fe00::1",        // not global unicast
+    ] {
+        let ip: IpAddr = addr.parse().expect("valid ip");
+        assert!(is_blocked_ip(ip), "{addr} must be blocked");
+    }
+}
+
+#[test]
 fn adjacent_public_ipv4_ranges_are_allowed() {
     for addr in [
         "172.15.255.255",

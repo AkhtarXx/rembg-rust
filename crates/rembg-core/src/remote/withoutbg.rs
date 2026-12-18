@@ -1,9 +1,10 @@
 //! withoutBG cloud API session.
 
+use std::io::Read;
 use std::time::Duration;
 
 use image::{DynamicImage, GrayImage};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT as USER_AGENT_HEADER};
 use serde_json::Value;
 use uuid::Uuid;
@@ -18,6 +19,26 @@ pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!("rembg/", env!("CARGO_PKG_VERSION"));
 
 const ENV_API_KEY: &str = "WITHOUTBG_API_KEY";
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_MASK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_limited(mut response: Response, limit: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if body.len().saturating_add(read) > limit {
+            return Err(format!("response exceeds {limit} byte limit"));
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Ok(body)
+}
 
 pub struct WithoutBgSession {
     api_key: String,
@@ -30,9 +51,15 @@ impl WithoutBgSession {
     pub fn new(options: &SessionOptions) -> Result<Self> {
         let api_key = resolve_api_key(options)?;
         let timeout = resolve_timeout(options)?;
-        let client = Client::builder().timeout(timeout).build().map_err(|e| {
-            RembgError::Remote(format!("failed to create withoutbg HTTP client: {e}"))
-        })?;
+        let client = Client::builder()
+            .timeout(timeout)
+            // Never follow redirects: the X-API-Key header must not be
+            // forwarded to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                RembgError::Remote(format!("failed to create withoutbg HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             api_key,
@@ -92,7 +119,8 @@ impl WithoutBgSession {
 
         let status = response.status();
         if !status.is_success() {
-            let raw = response.text().unwrap_or_default();
+            let raw = read_limited(response, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&raw);
             let detail = parse_error_detail(&raw);
             return Err(RembgError::Remote(format!(
                 "withoutbg API error ({}): {detail}",
@@ -100,8 +128,7 @@ impl WithoutBgSession {
             )));
         }
 
-        let mask_bytes = response
-            .bytes()
+        let mask_bytes = read_limited(response, MAX_MASK_RESPONSE_BYTES)
             .map_err(|e| RembgError::Remote(format!("withoutbg API request failed: {e}")))?;
         let mask_image = load_image(&mask_bytes)?;
         let mask = to_gray8(&mask_image);

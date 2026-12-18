@@ -29,13 +29,32 @@ pub const PREDICT_EXTRAS: &[&str] = &[
 ];
 
 /// Result of parsing an extras object.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ParsedExtras {
     pub session: SessionOptions,
     pub predict: PredictOptions,
     pub putalpha: bool,
     /// Raw keys retained for diagnostics/cache keys.
     pub raw: Map<String, Value>,
+}
+
+impl std::fmt::Debug for ParsedExtras {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_raw = self.raw.keys().map(|key| {
+            if key == "api_key" {
+                (key.clone(), Value::String("<redacted>".into()))
+            } else {
+                (key.clone(), self.raw[key].clone())
+            }
+        });
+        formatter
+            .debug_struct("ParsedExtras")
+            .field("session", &self.session)
+            .field("predict", &self.predict)
+            .field("putalpha", &self.putalpha)
+            .field("raw", &redacted_raw.collect::<Map<String, Value>>())
+            .finish()
+    }
 }
 
 fn allowed_keys() -> BTreeSet<&'static str> {

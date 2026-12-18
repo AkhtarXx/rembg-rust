@@ -4,7 +4,7 @@ use image::DynamicImage;
 use tracing::warn;
 
 use crate::cutout;
-use crate::error::Result;
+use crate::error::{RembgError, Result};
 use crate::image_ops;
 use crate::postprocess;
 use crate::session::{RemoveOptions, Session};
@@ -16,12 +16,26 @@ pub fn remove_image(
     session: &dyn Session,
     options: &RemoveOptions,
 ) -> Result<DynamicImage> {
+    if image.width() == 0 || image.height() == 0 {
+        return Err(RembgError::InvalidInput("image has zero size".into()));
+    }
     let original = image.clone();
     let model_img = image_ops::prepare_model_image(image);
     let masks = session.predict(&model_img, &options.predict)?;
 
     let mut cutouts: Vec<DynamicImage> = Vec::with_capacity(masks.len());
+    let (model_w, model_h) = (model_img.width(), model_img.height());
     for mask in masks {
+        if mask.width() == 0 || mask.height() == 0 {
+            return Err(RembgError::InvalidInput(
+                "session returned an empty mask".into(),
+            ));
+        }
+        let mask = if mask.width() == model_w && mask.height() == model_h {
+            mask
+        } else {
+            image_ops::resize_mask_lanczos(&mask, model_w, model_h)
+        };
         let mask = if options.post_process_mask {
             postprocess::post_process_mask(&mask)
         } else {

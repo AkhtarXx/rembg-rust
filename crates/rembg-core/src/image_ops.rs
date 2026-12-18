@@ -67,7 +67,9 @@ pub fn to_gray8(image: &DynamicImage) -> GrayImage {
 /// Images without an alpha channel yield a fully opaque mask (255).
 pub fn extract_alpha(image: &DynamicImage) -> GrayImage {
     match image {
-        DynamicImage::ImageLuma8(gray) => gray.clone(),
+        DynamicImage::ImageLuma8(gray) => {
+            GrayImage::from_pixel(gray.width(), gray.height(), Luma([255]))
+        }
         DynamicImage::ImageLumaA8(la) => {
             GrayImage::from_fn(la.width(), la.height(), |x, y| Luma([la.get_pixel(x, y)[1]]))
         }

@@ -1,10 +1,11 @@
 //! Atlas Cloud asynchronous background-removal session.
 
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use image::{DynamicImage, GrayImage, Luma};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT as USER_AGENT_HEADER};
 use serde_json::{Value, json};
 
@@ -24,6 +25,27 @@ pub const USER_AGENT: &str = concat!("rembg/", env!("CARGO_PKG_VERSION"));
 
 const ENV_API_KEY: &str = "ATLASCLOUD_API_KEY";
 const ENV_MODEL: &str = "ATLASCLOUD_MODEL";
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_JSON_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OUTPUT_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
+
+fn read_limited(mut response: Response, limit: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if body.len().saturating_add(read) > limit {
+            return Err(format!("response exceeds {limit} byte limit"));
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Ok(body)
+}
 
 #[derive(serde::Serialize)]
 struct GenerateRequest<'a> {
@@ -58,9 +80,15 @@ impl AtlasCloudSession {
             ));
         }
         let poll_interval = Duration::from_secs_f64(POLL_INTERVAL);
-        let client = Client::builder().timeout(timeout).build().map_err(|e| {
-            RembgError::Remote(format!("failed to create atlascloud HTTP client: {e}"))
-        })?;
+        let client = Client::builder()
+            .timeout(timeout)
+            // Never follow redirects: API credentials and output URLs are
+            // attacker-influenced and must not cross origins silently.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                RembgError::Remote(format!("failed to create atlascloud HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             api_key,
@@ -158,15 +186,15 @@ impl AtlasCloudSession {
             .map_err(|e| RembgError::Remote(format!("atlascloud API request failed: {e}")))?;
         let status = response.status();
         if !status.is_success() {
-            let raw = response.text().unwrap_or_default();
+            let raw = read_limited(response, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&raw);
             let detail = parse_error_detail(&raw);
             return Err(RembgError::Remote(format!(
                 "atlascloud API error ({}): {detail}",
                 status.as_u16()
             )));
         }
-        let bytes = response
-            .bytes()
+        let bytes = read_limited(response, MAX_JSON_RESPONSE_BYTES)
             .map_err(|e| RembgError::Remote(format!("atlascloud API request failed: {e}")))?;
         serde_json::from_slice(&bytes)
             .map_err(|e| RembgError::Remote(format!("atlascloud API returned invalid JSON: {e}")))
@@ -219,11 +247,7 @@ impl AtlasCloudSession {
             })?;
 
         loop {
-            let url = format!(
-                "{}/{}",
-                self.prediction_url.trim_end_matches('/'),
-                request_id
-            );
+            let url = self.prediction_url_for(request_id)?;
             let response = self.request_json(&url, None)?;
             let result = response
                 .get("data")
@@ -280,6 +304,23 @@ impl AtlasCloudSession {
         }
     }
 
+    /// Build `prediction_url/<request_id>` with the id percent-encoded as one
+    /// path segment, so `?`, `#`, `/` or control characters in a server-provided
+    /// id cannot alter the request target.
+    fn prediction_url_for(&self, request_id: &str) -> Result<String> {
+        let mut url = url::Url::parse(&self.prediction_url).map_err(|e| {
+            RembgError::InvalidInput(format!("invalid atlascloud prediction URL: {e}"))
+        })?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                RembgError::InvalidInput("invalid atlascloud prediction URL".into())
+            })?;
+            segments.pop_if_empty();
+            segments.push(request_id);
+        }
+        Ok(url.to_string())
+    }
+
     fn fetch(&self, url: &str) -> Result<Vec<u8>> {
         let is_https = url::Url::parse(url)
             .map(|parsed| parsed.scheme() == "https")
@@ -303,10 +344,8 @@ impl AtlasCloudSession {
                 status.as_u16()
             )));
         }
-        let bytes = response
-            .bytes()
-            .map_err(|e| RembgError::Remote(format!("atlascloud output download failed: {e}")))?;
-        Ok(bytes.to_vec())
+        read_limited(response, MAX_OUTPUT_RESPONSE_BYTES)
+            .map_err(|e| RembgError::Remote(format!("atlascloud output download failed: {e}")))
     }
 }
 

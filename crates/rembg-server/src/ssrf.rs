@@ -115,8 +115,19 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_blocked_v6(ip: Ipv6Addr) -> bool {
-    // IPv4-mapped addresses are deliberately absent here: they are allowed
-    // when the embedded IPv4 address is public and rejected otherwise.
+    // IPv4-mapped addresses are allowed when the embedded IPv4 is public and
+    // rejected by `is_blocked_ip` otherwise.
+    if ip.to_ipv4_mapped().is_some() {
+        return false;
+    }
+    // Allowlist global unicast (2000::/3) only. This rejects IPv4-compatible
+    // (::/96), local-use NAT64 (64:ff9b:1::/48), and all unallocated or
+    // reserved space outside global unicast, matching Python's conservative
+    // `is_private`/`is_reserved` classification.
+    let first_segment = ip.segments()[0];
+    if (first_segment & 0xe000) != 0x2000 {
+        return true;
+    }
     const BLOCKED: &[(Ipv6Addr, u32)] = &[
         (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 128), // ::/128
         (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128), // ::1/128

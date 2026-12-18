@@ -38,14 +38,22 @@ fn json_number(value: f64) -> Value {
         .map_or_else(|| Value::String(value.to_string()), Value::Number)
 }
 
+/// Hash a secret so cache keys remain distinct without retaining the raw key.
+fn hash_secret(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Canonical JSON value for every `SessionOptions` field.
 ///
 /// Object keys are written in sorted order, so the serialization is
 /// deterministic whether `serde_json`'s map is a `BTreeMap` or an insertion
-/// ordered map.
+/// ordered map. API keys are represented by their SHA-256 digest.
 fn options_value(options: &SessionOptions) -> Value {
     json!({
-        "api_key": &options.api_key,
+        "api_key": options.api_key.as_deref().map(hash_secret),
         "model": &options.model,
         "model_path": options
             .model_path

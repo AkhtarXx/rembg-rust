@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use commands::{BCommand, DCommand, ICommand, MCommand};
+use commands::{BCommand, DCommand, ICommand, MCommand, PCommand, SCommand};
 
 use crate::common::{CliError, translate_legacy_flags};
 
@@ -32,8 +32,26 @@ enum Commands {
     D(DCommand),
     /// migrate models from the legacy ~/.u2net directory
     M(MCommand),
-    // NOTE: `P(PCommand)` and `S(SCommand)` are wired in when the parallel
-    // `p`/`s` command branch is merged.
+    /// for a folder as input
+    P(PCommand),
+    /// for a http server
+    S(SCommand),
+}
+
+fn map_batch_failure(failure: commands::p::CliFailure) -> CliError {
+    if failure.code == 2 {
+        CliError::usage(failure.message)
+    } else {
+        CliError::runtime(failure.message)
+    }
+}
+
+fn map_server_failure(failure: commands::s::CliFailure) -> CliError {
+    if failure.code == 2 {
+        CliError::usage(failure.message)
+    } else {
+        CliError::runtime(failure.message)
+    }
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
@@ -42,6 +60,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Commands::B(command) => command.run(),
         Commands::D(command) => command.run(),
         Commands::M(command) => command.run(),
+        Commands::P(command) => command.run().map_err(map_batch_failure),
+        Commands::S(command) => command.run().map_err(map_server_failure),
     }
 }
 

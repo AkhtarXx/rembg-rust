@@ -16,6 +16,42 @@ fn ort_error(error: impl std::fmt::Display) -> RembgError {
     RembgError::Ort(error.to_string())
 }
 
+fn compiled_accelerators() -> Vec<String> {
+    let mut providers = Vec::new();
+    if cfg!(feature = "cuda") {
+        providers.push("CUDAExecutionProvider".to_owned());
+    }
+    if cfg!(feature = "rocm") {
+        providers.push("ROCMExecutionProvider".to_owned());
+    }
+    if cfg!(feature = "directml") {
+        providers.push("DirectMLExecutionProvider".to_owned());
+    }
+    if cfg!(feature = "openvino") {
+        providers.push("OpenVINOExecutionProvider".to_owned());
+    }
+    providers
+}
+
+fn provider_is_compiled(provider: &str) -> bool {
+    if provider.eq_ignore_ascii_case("CPUExecutionProvider") {
+        return true;
+    }
+    if provider.eq_ignore_ascii_case("CUDAExecutionProvider") {
+        return cfg!(feature = "cuda");
+    }
+    if provider.eq_ignore_ascii_case("ROCMExecutionProvider") {
+        return cfg!(feature = "rocm");
+    }
+    if provider.eq_ignore_ascii_case("DirectMLExecutionProvider") {
+        return cfg!(feature = "directml");
+    }
+    if provider.eq_ignore_ascii_case("OpenVINOExecutionProvider") {
+        return cfg!(feature = "openvino");
+    }
+    false
+}
+
 /// Initialize the process-global ONNX Runtime environment exactly once.
 pub fn init_ort() -> Result<&'static Environment> {
     let result = ORT_ENV.get_or_init(|| {
@@ -83,7 +119,7 @@ fn build_session(
             .iter()
             .any(|p| p.eq_ignore_ascii_case("CUDAExecutionProvider"))
     {
-        providers.push(ort::ep::CUDA::default().build());
+        providers.push(ort::ep::CUDA::default().build().error_on_failure());
     }
     #[cfg(feature = "rocm")]
     if _with_accelerators
@@ -92,7 +128,7 @@ fn build_session(
             .iter()
             .any(|p| p.eq_ignore_ascii_case("ROCMExecutionProvider"))
     {
-        providers.push(ort::ep::ROCm::default().build());
+        providers.push(ort::ep::ROCm::default().build().error_on_failure());
     }
     #[cfg(feature = "directml")]
     if _with_accelerators
@@ -101,7 +137,7 @@ fn build_session(
             .iter()
             .any(|p| p.eq_ignore_ascii_case("DirectMLExecutionProvider"))
     {
-        providers.push(ort::ep::DirectML::default().build());
+        providers.push(ort::ep::DirectML::default().build().error_on_failure());
     }
     #[cfg(feature = "openvino")]
     if _with_accelerators
@@ -110,7 +146,7 @@ fn build_session(
             .iter()
             .any(|p| p.eq_ignore_ascii_case("OpenVINOExecutionProvider"))
     {
-        providers.push(ort::ep::OpenVINO::default().build());
+        providers.push(ort::ep::OpenVINO::default().build().error_on_failure());
     }
 
     if !providers.is_empty() {
@@ -131,28 +167,65 @@ pub struct OrtModel {
 
 impl OrtModel {
     /// Load an ONNX model from disk. Accelerator requests fall back to CPU with
-    /// a warning if the requested provider cannot be loaded.
+    /// a warning if the requested provider was not compiled in or cannot be
+    /// loaded at runtime.
     pub fn load(path: &Path, options: &OrtLoadOptions) -> Result<Self> {
         let env = init_ort()?;
-        let requested_accelerators = options
+        // With no explicit provider list, mirror Python's automatic selection
+        // by using every accelerator compiled into this build.
+        let requested: Vec<String> = if options
+            .providers
+            .iter()
+            .any(|p| !p.eq_ignore_ascii_case("CPUExecutionProvider"))
+        {
+            options.providers.clone()
+        } else {
+            compiled_accelerators()
+        };
+        let supported: Vec<String> = requested
+            .iter()
+            .filter(|provider| provider_is_compiled(provider))
+            .cloned()
+            .collect();
+        let unsupported: Vec<String> = requested
+            .iter()
+            .filter(|provider| !provider_is_compiled(provider))
+            .cloned()
+            .collect();
+
+        if !unsupported.is_empty() {
+            if let Some(warning) =
+                provider_fallback_warning(&unsupported, &["CPUExecutionProvider".into()])
+            {
+                tracing::warn!(%warning, "requested execution provider is not compiled into this build");
+            }
+        }
+
+        let effective = OrtLoadOptions {
+            threads: options.threads,
+            providers: supported,
+        };
+        let use_accelerators = effective
             .providers
             .iter()
             .any(|p| !p.eq_ignore_ascii_case("CPUExecutionProvider"));
-
-        let session = if requested_accelerators {
-            match build_session(env, path, options, true) {
+        let session = if use_accelerators {
+            match build_session(env, path, &effective, true) {
                 Ok(session) => session,
                 Err(first_error) => {
                     tracing::warn!(
                         "{}; falling back to CPU ({first_error})",
-                        provider_fallback_warning(&options.providers, &["CPUExecutionProvider".into()])
-                            .unwrap_or_else(|| "execution provider failed".into())
+                        provider_fallback_warning(
+                            &effective.providers,
+                            &["CPUExecutionProvider".into()]
+                        )
+                        .unwrap_or_else(|| "execution provider failed".into())
                     );
-                    build_session(env, path, options, false)?
+                    build_session(env, path, &effective, false)?
                 }
             }
         } else {
-            build_session(env, path, options, false)?
+            build_session(env, path, &effective, false)?
         };
 
         let input_names: Vec<String> = session
@@ -215,7 +288,14 @@ impl OrtModel {
     ) -> Result<Vec<(Vec<i64>, Vec<f32>)>> {
         let mut tensors: Vec<(String, DynTensor)> = Vec::with_capacity(inputs.len());
         for (name, shape, data) in inputs {
-            let expected: usize = shape.iter().map(|&d| d.max(0) as usize).product();
+            let expected = shape
+                .iter()
+                .try_fold(1usize, |acc, &dim| {
+                    usize::try_from(dim).ok().and_then(|d| acc.checked_mul(d))
+                })
+                .ok_or_else(|| {
+                    RembgError::Ort(format!("input '{name}' has an invalid shape {shape:?}"))
+                })?;
             if expected != data.len() {
                 return Err(RembgError::Ort(format!(
                     "input '{name}' shape {shape:?} expects {expected} values, got {}",

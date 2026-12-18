@@ -7,6 +7,15 @@ use crate::image_ops::to_rgb8;
 use crate::matting::{estimate_alpha_cf, estimate_foreground_ml, trimap_from_mask};
 use crate::session::Mask;
 
+/// Read a mask pixel, treating an empty mask as fully transparent instead of
+/// panicking. Callers in the removal pipeline reject empty masks first.
+fn mask_value(mask: &Mask, x: u32, y: u32) -> u8 {
+    if mask.width() == 0 || mask.height() == 0 {
+        return 0;
+    }
+    mask.get_pixel(x.min(mask.width() - 1), y.min(mask.height() - 1))[0]
+}
+
 /// Perform a simple cutout: multiply the RGBA image by the mask.
 ///
 /// This mirrors `Image.composite(img, Image.new("RGBA", img.size, 0), mask)`:
@@ -19,7 +28,7 @@ pub fn naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
     for y in 0..h {
         for x in 0..w {
             let p = src.get_pixel(x, y);
-            let m = u32::from(mask.get_pixel(x.min(mask.width().saturating_sub(1)), y.min(mask.height().saturating_sub(1)))[0]);
+            let m = u32::from(mask_value(mask, x, y));
             let scale = |c: u8| -> u8 { ((u32::from(c) * m + 127) / 255) as u8 };
             out.put_pixel(
                 x,
@@ -40,8 +49,7 @@ pub fn putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
     let (w, h) = (out.width(), out.height());
     for y in 0..h {
         for x in 0..w {
-            let m = mask.get_pixel(x.min(mask.width().saturating_sub(1)), y.min(mask.height().saturating_sub(1)))[0];
-            out.get_pixel_mut(x, y)[3] = m;
+            out.get_pixel_mut(x, y)[3] = mask_value(mask, x, y);
         }
     }
     out
@@ -57,7 +65,7 @@ pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
     let mut alpha = vec![0.0f32; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
-            let m = mask.get_pixel(x.min(mask.width().saturating_sub(1)), y.min(mask.height().saturating_sub(1)))[0];
+            let m = mask_value(mask, x, y);
             alpha[(y * w + x) as usize] = f32::from(m) / 255.0;
         }
     }
@@ -67,7 +75,7 @@ pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
         for x in 0..w {
             let i = (y * w + x) as usize;
             let fg = foreground[i];
-            let a = mask.get_pixel(x.min(mask.width().saturating_sub(1)), y.min(mask.height().saturating_sub(1)))[0];
+            let a = mask_value(mask, x, y);
             out.put_pixel(
                 x,
                 y,
@@ -139,34 +147,49 @@ pub fn alpha_matting_cutout(
     Ok(out)
 }
 
+/// Pillow's `SHIFTFORDIV255` helper used by `ImagingAlphaComposite`.
+fn shift_for_div255(value: u32) -> u32 {
+    ((value >> 8) + value) >> 8
+}
+
 /// Composite an RGBA image over a solid RGBA background, matching Pillow's
-/// `Image.alpha_composite(background, img)`.
+/// `Image.alpha_composite(background, img)` bit-for-bit (integer fixed-point
+/// math with 7 precision bits).
 pub fn apply_background_color(img: &RgbaImage, color: [u8; 4]) -> RgbaImage {
     let (w, h) = (img.width(), img.height());
     let mut out = RgbaImage::new(w, h);
-    let bg = [
-        f64::from(color[0]),
-        f64::from(color[1]),
-        f64::from(color[2]),
-    ];
-    let bg_a = f64::from(color[3]) / 255.0;
+    let da = u32::from(color[3]);
     for y in 0..h {
         for x in 0..w {
-            let fg_px = img.get_pixel(x, y);
-            let fg_a = f64::from(fg_px[3]) / 255.0;
-            let out_a = fg_a + bg_a * (1.0 - fg_a);
-            if out_a <= 0.0 {
+            let src = img.get_pixel(x, y);
+            let sa = u32::from(src[3]);
+            if sa == 0 {
+                out.put_pixel(x, y, Rgba(color));
+                continue;
+            }
+            let blend = da * (255 - sa);
+            let outa255 = sa * 255 + blend;
+            if outa255 == 0 {
                 out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
                 continue;
             }
-            let mut rgb = [0u8; 3];
-            for c in 0..3 {
-                let fg = f64::from(fg_px[c]);
-                let value = (fg * fg_a + bg[c] * bg_a * (1.0 - fg_a)) / out_a;
-                rgb[c] = value.round().clamp(0.0, 255.0) as u8;
-            }
-            let alpha = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], alpha]));
+            let coef1 = sa * 255 * 255 * 128 / outa255;
+            let coef2 = 255 * 128 - coef1;
+            let channel = |s: u8, d: u8| -> u8 {
+                (shift_for_div255(u32::from(s) * coef1 + u32::from(d) * coef2 + (0x80 << 7)) >> 7)
+                    as u8
+            };
+            let out_a = shift_for_div255(outa255 + 0x80) as u8;
+            out.put_pixel(
+                x,
+                y,
+                Rgba([
+                    channel(src[0], color[0]),
+                    channel(src[1], color[1]),
+                    channel(src[2], color[2]),
+                    out_a,
+                ]),
+            );
         }
     }
     out
@@ -236,6 +259,20 @@ mod tests {
         // Opaque background hides the foreground.
         let out = apply_background_color(&empty, [10, 20, 30, 255]);
         assert_eq!(out.get_pixel(0, 0), &Rgba([10, 20, 30, 255]));
+
+        // Pillow fixed-point edge cases with translucent backgrounds.
+        let mut a = RgbaImage::new(1, 1);
+        a.put_pixel(0, 0, Rgba([81, 77, 15, 7]));
+        assert_eq!(
+            apply_background_color(&a, [198, 74, 29, 194]).get_pixel(0, 0),
+            &Rgba([194, 74, 29, 196])
+        );
+        let mut b = RgbaImage::new(1, 1);
+        b.put_pixel(0, 0, Rgba([3, 154, 91, 187]));
+        assert_eq!(
+            apply_background_color(&b, [82, 37, 136, 3]).get_pixel(0, 0),
+            &Rgba([3, 153, 91, 188])
+        );
     }
 
     #[test]
