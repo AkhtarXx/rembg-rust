@@ -35,6 +35,7 @@ struct SlowBuilder {
     released: Mutex<bool>,
     condvar: Condvar,
     fail: AtomicBool,
+    typed_error: Mutex<Option<&'static str>>,
     calls: AtomicUsize,
     active: AtomicUsize,
     max_active: AtomicUsize,
@@ -47,6 +48,7 @@ impl SlowBuilder {
             released: Mutex::new(false),
             condvar: Condvar::new(),
             fail: AtomicBool::new(false),
+            typed_error: Mutex::new(None),
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
@@ -56,6 +58,13 @@ impl SlowBuilder {
 
     fn set_fail(&self, fail: bool) {
         self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_typed_error(&self, kind: &'static str) {
+        *self
+            .typed_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(kind);
     }
 
     fn release(&self) {
@@ -105,6 +114,21 @@ impl SessionFactory for SlowBuilder {
             return Err(RembgError::Other(
                 "builder timed out waiting for release".to_owned(),
             ));
+        }
+        if let Some(kind) = *self
+            .typed_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return match kind {
+                "required" => Err(RembgError::ModelPathRequired),
+                "outside" => Err(RembgError::ModelPathOutside(PathBuf::from("/models"))),
+                "missing" => Err(RembgError::MissingApiKey("missing key".to_owned())),
+                "prompt" => Err(RembgError::InvalidPrompt("bad prompt".to_owned())),
+                "unsupported" => Err(RembgError::UnsupportedModel("nope".to_owned())),
+                "input" => Err(RembgError::InvalidInput("bad input".to_owned())),
+                _ => Err(RembgError::Other("build failed".to_owned())),
+            };
         }
         if self.fail.load(Ordering::SeqCst) {
             return Err(RembgError::Other("build failed".to_owned()));
@@ -161,28 +185,24 @@ fn options_with_path(name: &str) -> SessionOptions {
 }
 
 #[test]
-fn cache_key_includes_every_session_option() {
+fn cache_key_normalizes_irrelevant_options_per_model() {
     let base = SessionOptions::default();
     let base_key = cache_key("u2net", &base);
     assert_eq!(base_key, cache_key("u2net", &SessionOptions::default()));
     assert_ne!(base_key, cache_key("isnet-general-use", &base));
 
-    let model_path_a = cache_key(
-        "u2net",
-        &SessionOptions {
-            model_path: Some(PathBuf::from("/models/a.onnx")),
-            ..SessionOptions::default()
-        },
-    );
-    let model_path_b = cache_key(
-        "u2net",
-        &SessionOptions {
-            model_path: Some(PathBuf::from("/models/b.onnx")),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, model_path_a);
-    assert_ne!(model_path_a, model_path_b);
+    // Local regular ONNX models key only on model, providers and threads.
+    let local_noise = SessionOptions {
+        model_path: Some(PathBuf::from("/models/a.onnx")),
+        sam_model: Some("vit_b".to_owned()),
+        sam_quant: true,
+        api_key: Some("key-a".to_owned()),
+        model: Some("atlas-model".to_owned()),
+        timeout: Some(1.5),
+        poll_timeout: Some(3.0),
+        ..SessionOptions::default()
+    };
+    assert_eq!(base_key, cache_key("u2net", &local_noise));
 
     let providers = cache_key(
         "u2net",
@@ -207,76 +227,6 @@ fn cache_key_includes_every_session_option() {
     assert_ne!(base_key, providers);
     assert_ne!(providers, reordered_providers);
 
-    let sam_model = cache_key(
-        "u2net",
-        &SessionOptions {
-            sam_model: Some("vit_b".to_owned()),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, sam_model);
-
-    let sam_quant = cache_key(
-        "u2net",
-        &SessionOptions {
-            sam_quant: true,
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, sam_quant);
-
-    let api_key_a = cache_key(
-        "u2net",
-        &SessionOptions {
-            api_key: Some("key-a".to_owned()),
-            ..SessionOptions::default()
-        },
-    );
-    let api_key_b = cache_key(
-        "u2net",
-        &SessionOptions {
-            api_key: Some("key-b".to_owned()),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, api_key_a);
-    assert_ne!(api_key_a, api_key_b);
-
-    let remote_model = cache_key(
-        "u2net",
-        &SessionOptions {
-            model: Some("atlas-model".to_owned()),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, remote_model);
-
-    let timeout_a = cache_key(
-        "u2net",
-        &SessionOptions {
-            timeout: Some(1.5),
-            ..SessionOptions::default()
-        },
-    );
-    let timeout_b = cache_key(
-        "u2net",
-        &SessionOptions {
-            timeout: Some(2.5),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, timeout_a);
-    assert_ne!(timeout_a, timeout_b);
-
-    let poll_timeout = cache_key(
-        "u2net",
-        &SessionOptions {
-            poll_timeout: Some(3.0),
-            ..SessionOptions::default()
-        },
-    );
-    assert_ne!(base_key, poll_timeout);
-
     let threads = cache_key(
         "u2net",
         &SessionOptions {
@@ -285,6 +235,275 @@ fn cache_key_includes_every_session_option() {
         },
     );
     assert_ne!(base_key, threads);
+
+    // Custom models include the canonical model_path plus providers/threads.
+    let custom_base = cache_key("u2net_custom", &SessionOptions::default());
+    let custom_a = cache_key(
+        "u2net_custom",
+        &SessionOptions {
+            model_path: Some(PathBuf::from("/models/a.onnx")),
+            ..SessionOptions::default()
+        },
+    );
+    let custom_b = cache_key(
+        "u2net_custom",
+        &SessionOptions {
+            model_path: Some(PathBuf::from("/models/b.onnx")),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(custom_base, custom_a);
+    assert_ne!(custom_a, custom_b);
+    assert_eq!(
+        custom_a,
+        cache_key(
+            "u2net_custom",
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/sub/../a.onnx")),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_eq!(
+        custom_a,
+        cache_key(
+            "u2net_custom",
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                api_key: Some("noise".to_owned()),
+                model: Some("atlas-model".to_owned()),
+                timeout: Some(2.0),
+                poll_timeout: Some(4.0),
+                sam_model: Some("vit_b".to_owned()),
+                sam_quant: true,
+                ..SessionOptions::default()
+            },
+        )
+    );
+    for name in ["dis_custom", "ben_custom"] {
+        let a = cache_key(
+            name,
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                ..SessionOptions::default()
+            },
+        );
+        let b = cache_key(
+            name,
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/b.onnx")),
+                ..SessionOptions::default()
+            },
+        );
+        assert_ne!(a, b, "model {name}");
+    }
+
+    // SAM keys on sam_model, sam_quant, providers and threads.
+    let sam_base = cache_key("sam", &base);
+    let sam_model = cache_key(
+        "sam",
+        &SessionOptions {
+            sam_model: Some("vit_b".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    let sam_quant = cache_key(
+        "sam",
+        &SessionOptions {
+            sam_quant: true,
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(sam_base, sam_model);
+    assert_ne!(sam_base, sam_quant);
+    assert_eq!(
+        sam_base,
+        cache_key(
+            "sam",
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                api_key: Some("key-a".to_owned()),
+                model: Some("atlas-model".to_owned()),
+                timeout: Some(1.5),
+                poll_timeout: Some(3.0),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        sam_base,
+        cache_key(
+            "sam",
+            &SessionOptions {
+                threads: Some(2),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        sam_base,
+        cache_key(
+            "sam",
+            &SessionOptions {
+                providers: vec!["CPUExecutionProvider".to_owned()],
+                ..SessionOptions::default()
+            },
+        )
+    );
+
+    // Atlas Cloud keys on hashed api_key, remote model, timeouts, threads,
+    // providers, and ignores model_path/SAM fields.
+    let atlas_base = cache_key("atlascloud", &base);
+    let api_key_a = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            api_key: Some("key-a".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    let api_key_b = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            api_key: Some("key-b".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(atlas_base, api_key_a);
+    assert_ne!(api_key_a, api_key_b);
+    assert!(
+        !api_key_a.contains("key-a"),
+        "raw API key leaked into cache key"
+    );
+
+    let remote_model = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            model: Some("atlas-model".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(atlas_base, remote_model);
+
+    let timeout_a = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            timeout: Some(1.5),
+            ..SessionOptions::default()
+        },
+    );
+    let timeout_b = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            timeout: Some(2.5),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(atlas_base, timeout_a);
+    assert_ne!(timeout_a, timeout_b);
+
+    let poll_timeout = cache_key(
+        "atlascloud",
+        &SessionOptions {
+            poll_timeout: Some(3.0),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(atlas_base, poll_timeout);
+    assert_ne!(
+        atlas_base,
+        cache_key(
+            "atlascloud",
+            &SessionOptions {
+                threads: Some(4),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        atlas_base,
+        cache_key(
+            "atlascloud",
+            &SessionOptions {
+                providers: vec!["CPUExecutionProvider".to_owned()],
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_eq!(
+        atlas_base,
+        cache_key(
+            "atlascloud",
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                sam_model: Some("vit_b".to_owned()),
+                sam_quant: true,
+                ..SessionOptions::default()
+            },
+        )
+    );
+
+    // withoutBG keys on hashed api_key/timeouts but ignores the unused remote
+    // model field.
+    let without_base = cache_key("withoutbg", &base);
+    let without_key_a = cache_key(
+        "withoutbg",
+        &SessionOptions {
+            api_key: Some("key-a".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    let without_key_b = cache_key(
+        "withoutbg",
+        &SessionOptions {
+            api_key: Some("key-b".to_owned()),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(without_base, without_key_a);
+    assert_ne!(without_key_a, without_key_b);
+    assert!(!without_key_a.contains("key-a"));
+    assert_eq!(
+        without_base,
+        cache_key(
+            "withoutbg",
+            &SessionOptions {
+                model: Some("atlas-model".to_owned()),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        without_base,
+        cache_key(
+            "withoutbg",
+            &SessionOptions {
+                timeout: Some(1.5),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        without_base,
+        cache_key(
+            "withoutbg",
+            &SessionOptions {
+                poll_timeout: Some(3.0),
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_eq!(
+        without_base,
+        cache_key(
+            "withoutbg",
+            &SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                sam_model: Some("vit_b".to_owned()),
+                sam_quant: true,
+                ..SessionOptions::default()
+            },
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -305,8 +524,7 @@ async fn cached_session_is_reused_without_building() -> std::result::Result<(), 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn different_session_extras_build_different_sessions_and_same_options_reuse()
--> std::result::Result<(), BoxError> {
+async fn irrelevant_session_extras_reuse_the_cached_session() -> std::result::Result<(), BoxError> {
     let builder = Arc::new(SlowBuilder::new());
     builder.release();
     let cache = Arc::new(SessionCache::new(8));
@@ -315,30 +533,86 @@ async fn different_session_extras_build_different_sessions_and_same_options_reus
         model_path: Some(PathBuf::from("/models/a.onnx")),
         providers: vec!["CPUExecutionProvider".to_owned()],
         api_key: Some("key-a".to_owned()),
+        model: Some("atlas-model".to_owned()),
+        timeout: Some(1.5),
+        poll_timeout: Some(2.0),
+        sam_model: Some("vit_b".to_owned()),
+        sam_quant: true,
         ..SessionOptions::default()
     };
     let options_b = SessionOptions {
+        model_path: Some(PathBuf::from("/models/b.onnx")),
         api_key: Some("key-b".to_owned()),
+        model: Some("other-model".to_owned()),
+        timeout: Some(9.0),
+        poll_timeout: Some(9.0),
+        sam_model: None,
+        sam_quant: false,
         ..options_a.clone()
     };
 
     let first = get_session(&cache, &builder, "u2net", options_a.clone()).await?;
     let second = get_session(&cache, &builder, "u2net", options_b).await?;
-    assert!(!Arc::ptr_eq(&first, &second));
-    assert_eq!(builder.calls(), 2);
-    assert_eq!(cache.len(), 2);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(builder.calls(), 1);
+    assert_eq!(cache.len(), 1);
 
     // Predict-only extras are not part of SessionOptions, so identical session
     // options must reuse the cached session rather than building another one.
-    let third = get_session(&cache, &builder, "u2net", options_a.clone()).await?;
+    let third = get_session(&cache, &builder, "u2net", options_a).await?;
+    assert!(Arc::ptr_eq(&first, &third));
+    assert_eq!(builder.calls(), 1);
+
+    let other_model = get_session(
+        &cache,
+        &builder,
+        "isnet-general-use",
+        SessionOptions::default(),
+    )
+    .await?;
+    assert!(!Arc::ptr_eq(&first, &other_model));
+    assert_eq!(other_model.model_name(), "isnet-general-use");
+    assert_eq!(builder.calls(), 2);
+    assert_eq!(builder.built_options().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_paths_and_remote_credentials_build_distinct_sessions()
+-> std::result::Result<(), BoxError> {
+    let builder = Arc::new(SlowBuilder::new());
+    builder.release();
+    let cache = Arc::new(SessionCache::new(8));
+
+    let custom_a = SessionOptions {
+        model_path: Some(PathBuf::from("/models/a.onnx")),
+        ..SessionOptions::default()
+    };
+    let custom_b = SessionOptions {
+        model_path: Some(PathBuf::from("/models/b.onnx")),
+        ..SessionOptions::default()
+    };
+    let first = get_session(&cache, &builder, "u2net_custom", custom_a.clone()).await?;
+    let second = get_session(&cache, &builder, "u2net_custom", custom_b).await?;
+    let third = get_session(&cache, &builder, "u2net_custom", custom_a).await?;
+    assert!(!Arc::ptr_eq(&first, &second));
     assert!(Arc::ptr_eq(&first, &third));
     assert_eq!(builder.calls(), 2);
 
-    let other_model = get_session(&cache, &builder, "isnet-general-use", options_a).await?;
-    assert!(!Arc::ptr_eq(&first, &other_model));
-    assert_eq!(other_model.model_name(), "isnet-general-use");
-    assert_eq!(builder.calls(), 3);
-    assert_eq!(builder.built_options().len(), 3);
+    let remote_a = SessionOptions {
+        api_key: Some("key-a".to_owned()),
+        ..SessionOptions::default()
+    };
+    let remote_b = SessionOptions {
+        api_key: Some("key-b".to_owned()),
+        ..SessionOptions::default()
+    };
+    let remote_first = get_session(&cache, &builder, "atlascloud", remote_a.clone()).await?;
+    let remote_second = get_session(&cache, &builder, "atlascloud", remote_b).await?;
+    let remote_third = get_session(&cache, &builder, "atlascloud", remote_a).await?;
+    assert!(!Arc::ptr_eq(&remote_first, &remote_second));
+    assert!(Arc::ptr_eq(&remote_first, &remote_third));
+    assert_eq!(builder.calls(), 4);
     Ok(())
 }
 
@@ -392,7 +666,7 @@ async fn concurrent_builds_are_capped_at_max_sessions() -> std::result::Result<(
         let factory = factory(&builder);
         let options = options_with_path(&index.to_string());
         handles.push(tokio::spawn(async move {
-            cache.get(factory, "u2net".to_owned(), options).await
+            cache.get(factory, "u2net_custom".to_owned(), options).await
         }));
     }
 
@@ -476,26 +750,26 @@ async fn lru_eviction_order() -> std::result::Result<(), BoxError> {
     builder.release();
     let cache = Arc::new(SessionCache::new(2));
 
-    let a1 = get_session(&cache, &builder, "u2net", options_with_path("a")).await?;
-    let b1 = get_session(&cache, &builder, "u2net", options_with_path("b")).await?;
+    let a1 = get_session(&cache, &builder, "u2net_custom", options_with_path("a")).await?;
+    let b1 = get_session(&cache, &builder, "u2net_custom", options_with_path("b")).await?;
     assert_eq!(builder.calls(), 2);
 
     // Touch a so b becomes least-recently-used.
-    let a2 = get_session(&cache, &builder, "u2net", options_with_path("a")).await?;
+    let a2 = get_session(&cache, &builder, "u2net_custom", options_with_path("a")).await?;
     assert!(Arc::ptr_eq(&a1, &a2));
     assert_eq!(builder.calls(), 2);
 
     // Inserting c evicts b, not a.
-    let _c = get_session(&cache, &builder, "u2net", options_with_path("c")).await?;
+    let _c = get_session(&cache, &builder, "u2net_custom", options_with_path("c")).await?;
     assert_eq!(builder.calls(), 3);
     assert_eq!(cache.len(), 2);
 
-    let a3 = get_session(&cache, &builder, "u2net", options_with_path("a")).await?;
+    let a3 = get_session(&cache, &builder, "u2net_custom", options_with_path("a")).await?;
     assert!(Arc::ptr_eq(&a1, &a3));
     assert_eq!(builder.calls(), 3);
 
     // b was evicted, so this builds a new session (and evicts c).
-    let b2 = get_session(&cache, &builder, "u2net", options_with_path("b")).await?;
+    let b2 = get_session(&cache, &builder, "u2net_custom", options_with_path("b")).await?;
     assert!(!Arc::ptr_eq(&b1, &b2));
     assert_eq!(builder.calls(), 4);
     assert_eq!(cache.len(), 2);
@@ -527,16 +801,173 @@ async fn max_size_zero_clamps_to_one() -> std::result::Result<(), BoxError> {
     assert_eq!(cache.max_size(), 1);
     assert!(cache.is_empty());
 
-    let a = get_session(&cache, &builder, "u2net", options_with_path("a")).await?;
-    let b = get_session(&cache, &builder, "u2net", options_with_path("b")).await?;
+    let a = get_session(&cache, &builder, "u2net_custom", options_with_path("a")).await?;
+    let b = get_session(&cache, &builder, "u2net_custom", options_with_path("b")).await?;
     assert!(!Arc::ptr_eq(&a, &b));
     assert_eq!(cache.len(), 1);
     assert_eq!(builder.calls(), 2);
 
-    let a2 = get_session(&cache, &builder, "u2net", options_with_path("a")).await?;
+    let a2 = get_session(&cache, &builder, "u2net_custom", options_with_path("a")).await?;
     assert!(!Arc::ptr_eq(&a, &a2));
     assert_eq!(builder.calls(), 3);
     assert_eq!(cache.len(), 1);
     assert_eq!(cache.pending_len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_builds_are_capped_and_rejected_without_spawning()
+-> std::result::Result<(), BoxError> {
+    let builder = Arc::new(SlowBuilder::new());
+    let cache = Arc::new(SessionCache::with_max_pending(2, 2));
+    assert_eq!(cache.max_pending(), 2);
+
+    let mut handles = Vec::new();
+    for name in ["a", "b"] {
+        let cache = Arc::clone(&cache);
+        let factory = factory(&builder);
+        let options = options_with_path(name);
+        handles.push(tokio::spawn(async move {
+            cache.get(factory, "u2net_custom".to_owned(), options).await
+        }));
+    }
+    wait_until("two pending entries", || cache.pending_len() == 2).await;
+
+    // Same-key waiters still join the existing pending build at the cap.
+    let same_key = {
+        let cache = Arc::clone(&cache);
+        let factory = factory(&builder);
+        let options = options_with_path("a");
+        tokio::spawn(async move { cache.get(factory, "u2net_custom".to_owned(), options).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let rejected = timeout(
+        TIMEOUT,
+        cache.get(
+            factory(&builder),
+            "u2net_custom".to_owned(),
+            options_with_path("c"),
+        ),
+    )
+    .await
+    .expect("queue check should not block");
+    let Err(error) = rejected else {
+        return Err(std::io::Error::other("expected queue full error").into());
+    };
+    assert!(
+        error.to_string().contains("session build queue is full"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(builder.calls(), 2);
+    assert_eq!(cache.pending_len(), 2);
+
+    builder.release();
+    for handle in handles {
+        let joined = timeout(TIMEOUT, handle).await??;
+        let _session = joined?;
+    }
+    let same = timeout(TIMEOUT, same_key).await??;
+    let _same_session = same?;
+    assert_eq!(builder.calls(), 2);
+    assert_eq!(cache.pending_len(), 0);
+    assert_eq!(cache.len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_build_errors_preserve_variant_for_owner() -> std::result::Result<(), BoxError> {
+    let cases: &[(&str, fn(&RembgError) -> bool)] = &[
+        ("required", |error| {
+            matches!(error, RembgError::ModelPathRequired)
+        }),
+        ("outside", |error| {
+            matches!(
+                error,
+                RembgError::ModelPathOutside(path) if path == &PathBuf::from("/models")
+            )
+        }),
+        (
+            "missing",
+            |error| matches!(error, RembgError::MissingApiKey(message) if message == "missing key"),
+        ),
+        (
+            "prompt",
+            |error| matches!(error, RembgError::InvalidPrompt(message) if message == "bad prompt"),
+        ),
+        (
+            "unsupported",
+            |error| matches!(error, RembgError::UnsupportedModel(model) if model == "nope"),
+        ),
+        (
+            "input",
+            |error| matches!(error, RembgError::InvalidInput(message) if message == "bad input"),
+        ),
+    ];
+
+    for (kind, check) in cases {
+        let builder = Arc::new(SlowBuilder::new());
+        builder.release();
+        builder.set_typed_error(kind);
+        let cache = Arc::new(SessionCache::new(2));
+        let result = timeout(
+            TIMEOUT,
+            cache.get(
+                factory(&builder),
+                "u2net".to_owned(),
+                SessionOptions::default(),
+            ),
+        )
+        .await?;
+        let Err(error) = result else {
+            return Err(std::io::Error::other(format!("expected error for {kind}")).into());
+        };
+        assert!(check(&error), "unexpected error for {kind}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_build_errors_reach_owner_and_waiter() -> std::result::Result<(), BoxError> {
+    let builder = Arc::new(SlowBuilder::new());
+    builder.set_typed_error("outside");
+    let cache = Arc::new(SessionCache::new(4));
+
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let cache = Arc::clone(&cache);
+        let factory = factory(&builder);
+        handles.push(tokio::spawn(async move {
+            cache
+                .get(
+                    factory,
+                    "u2net_custom".to_owned(),
+                    SessionOptions::default(),
+                )
+                .await
+        }));
+    }
+    wait_until("one failing pending build", || {
+        builder.calls() == 1 && cache.pending_len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    builder.release();
+
+    for handle in handles {
+        let result = timeout(TIMEOUT, handle).await??;
+        let Err(error) = result else {
+            return Err(std::io::Error::other("expected typed error").into());
+        };
+        assert!(
+            matches!(
+                error,
+                RembgError::ModelPathOutside(ref path) if path == &PathBuf::from("/models")
+            ),
+            "unexpected error: {error}"
+        );
+    }
+    assert_eq!(cache.pending_len(), 0);
+    assert_eq!(cache.len(), 0);
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Session trait and shared option types.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use image::{DynamicImage, GrayImage};
@@ -50,6 +50,73 @@ impl std::fmt::Debug for SessionOptions {
             .field("poll_timeout", &self.poll_timeout)
             .field("threads", &self.threads)
             .finish()
+    }
+}
+
+/// Models that load a user-supplied ONNX file via `model_path`.
+const CUSTOM_MODEL_NAMES: &[&str] = &["u2net_custom", "dis_custom", "ben_custom"];
+
+/// Normalize a custom model path for cache keys without requiring the file to
+/// exist. Existing paths are canonicalized (resolving symlinks and `..`);
+/// missing paths are expanded and normalized lexically.
+fn canonical_model_path(path: &Path) -> PathBuf {
+    let expanded = match path.to_str() {
+        Some(text) => crate::paths::expand_user(text),
+        None => path.to_path_buf(),
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&expanded) {
+        return canonical;
+    }
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else if let Ok(current_dir) = std::env::current_dir() {
+        current_dir.join(expanded)
+    } else {
+        expanded
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+impl SessionOptions {
+    /// Return a copy containing only the options that affect a session for
+    /// `model`.
+    ///
+    /// Cache keys use this projection so model-irrelevant extras (for example
+    /// an `api_key` passed with a local ONNX model) cannot thrash the session
+    /// cache. Local regular models use providers/threads, custom models also
+    /// use the canonical `model_path`, SAM uses `sam_model`/`sam_quant`, and
+    /// remote models use their API key/timeouts plus the Atlas Cloud remote
+    /// model id (withoutBG ignores the unused remote model field).
+    pub fn cache_key_options(&self, model: &str) -> Self {
+        let mut normalized = Self {
+            providers: self.providers.clone(),
+            threads: self.threads,
+            ..Self::default()
+        };
+        if model == "sam" {
+            normalized.sam_model = self.sam_model.clone();
+            normalized.sam_quant = self.sam_quant;
+        } else if crate::models::model_requires_credentials(model) {
+            normalized.api_key = self.api_key.clone();
+            normalized.timeout = self.timeout;
+            normalized.poll_timeout = self.poll_timeout;
+            if model != "withoutbg" {
+                normalized.model = self.model.clone();
+            }
+        } else if CUSTOM_MODEL_NAMES.contains(&model) {
+            normalized.model_path = self.model_path.as_deref().map(canonical_model_path);
+        }
+        normalized
     }
 }
 

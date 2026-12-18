@@ -48,6 +48,16 @@ fn parse_max_sessions(raw: &str) -> Result<usize, String> {
     Ok(value)
 }
 
+fn parse_threads(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| "must be a positive integer".to_string())?;
+    if value < 1 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
 /// Options parsed by `clap` for the `s` subcommand.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 #[command(disable_help_flag = true)]
@@ -69,8 +79,8 @@ pub struct SArgs {
     )]
     pub log_level: String,
 
-    /// number of worker threads
-    #[arg(short = 't', long = "threads")]
+    /// number of inference worker threads
+    #[arg(short = 't', long = "threads", value_parser = parse_threads)]
     pub threads: Option<usize>,
 
     /// disable the browser UI (reduces idle CPU usage)
@@ -110,6 +120,7 @@ pub fn server_config(args: &SArgs) -> ServerConfig {
     ServerConfig {
         allow_remote_models: args.allow_remote_models,
         max_sessions: args.max_sessions,
+        threads: args.threads,
         enable_ui: !args.no_ui,
         ..ServerConfig::default()
     }
@@ -143,15 +154,11 @@ pub fn run(args: SArgs) -> Result<(), CliFailure> {
     if args.max_sessions < 1 {
         return Err(CliFailure::new(2, "--max-sessions must be at least 1."));
     }
+    if args.threads.is_some_and(|threads| threads < 1) {
+        return Err(CliFailure::new(2, "--threads must be at least 1."));
+    }
 
     init_tracing(&args.log_level);
-
-    if let Some(threads) = args.threads {
-        tracing::warn!(
-            threads,
-            "threads option is handled by ONNX Runtime; set OMP_NUM_THREADS before starting for custom thread counts."
-        );
-    }
 
     let config = server_config(&args);
     let display_host = if args.host == "0.0.0.0" {
@@ -315,10 +322,19 @@ mod tests {
     }
 
     #[test]
+    fn threads_must_be_at_least_one() {
+        for raw in ["0", "abc"] {
+            let error = parse_s(&["rembg", "s", "--threads", raw]).expect_err("threads rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
     fn server_config_maps_flags() {
         let defaults = server_config(&default_args());
         assert!(!defaults.allow_remote_models);
         assert_eq!(defaults.max_sessions, 8);
+        assert_eq!(defaults.threads, None);
         assert!(defaults.enable_ui);
         assert_eq!(
             defaults.max_image_bytes,
@@ -332,10 +348,12 @@ mod tests {
         let mut args = default_args();
         args.allow_remote_models = true;
         args.max_sessions = 3;
+        args.threads = Some(6);
         args.no_ui = true;
         let config = server_config(&args);
         assert!(config.allow_remote_models);
         assert_eq!(config.max_sessions, 3);
+        assert_eq!(config.threads, Some(6));
         assert!(!config.enable_ui);
     }
 
@@ -360,5 +378,14 @@ mod tests {
         let failure = run(args).expect_err("zero max sessions rejected");
         assert_eq!(failure.code, 2);
         assert!(failure.message.contains("max-sessions"));
+    }
+
+    #[test]
+    fn run_rejects_zero_threads_before_starting_server() {
+        let mut args = default_args();
+        args.threads = Some(0);
+        let failure = run(args).expect_err("zero threads rejected");
+        assert_eq!(failure.code, 2);
+        assert!(failure.message.contains("threads"));
     }
 }

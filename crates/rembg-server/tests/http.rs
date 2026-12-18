@@ -3,12 +3,14 @@
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use image::{DynamicImage, Luma, Rgb, RgbImage};
 use rembg_core::{
-    BoxSession, Mask, PredictOptions, Result, Session, SessionFactory, SessionOptions, VERSION,
+    BoxSession, Mask, PredictOptions, RembgError, Result, Session, SessionFactory, SessionOptions,
+    VERSION,
 };
 use rembg_server::{ServerConfig, build_app, build_app_with_factory};
 use serde_json::{Value, json};
@@ -89,6 +91,135 @@ fn recording_factory() -> (RecordingFactory, Arc<dyn SessionFactory>) {
     let factory = RecordingFactory::default();
     let trait_factory: Arc<dyn SessionFactory> = Arc::new(factory.clone());
     (factory, trait_factory)
+}
+
+/// A factory that blocks inside `create` until released, used to test
+/// admission control, request timeouts and pending-build limits.
+#[derive(Default)]
+struct BlockingFactory {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    started: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl BlockingFactory {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        let (lock, condvar) = &*self.state;
+        let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *released = true;
+        drop(released);
+        condvar.notify_all();
+    }
+}
+
+impl SessionFactory for BlockingFactory {
+    fn create(&self, model: &str, _options: &SessionOptions) -> Result<BoxSession> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.store(true, Ordering::SeqCst);
+        let (lock, condvar) = &*self.state;
+        let released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (released, _) = condvar
+            .wait_timeout_while(released, Duration::from_secs(10), |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = *released;
+        Ok(Arc::new(FakeSession {
+            model_name: model.to_owned(),
+            predictions: Arc::new(Mutex::new(Vec::new())),
+        }))
+    }
+}
+
+/// A factory that returns the same typed validation errors as real sessions
+/// before any network or model loading, and validates SAM prompts during
+/// prediction like `SamSession`.
+struct TypedValidationFactory;
+
+struct ValidatingSession {
+    model_name: String,
+}
+
+impl Session for ValidatingSession {
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    fn predict(&self, image: &DynamicImage, options: &PredictOptions) -> Result<Vec<Mask>> {
+        if self.model_name == "sam" {
+            rembg_core::sam::validate_prompt(
+                options.sam_prompt.as_ref(),
+                (image.height(), image.width()),
+            )?;
+        }
+        Ok(vec![Mask::from_pixel(
+            image.width(),
+            image.height(),
+            Luma([255u8]),
+        )])
+    }
+}
+
+impl SessionFactory for TypedValidationFactory {
+    fn create(&self, model: &str, options: &SessionOptions) -> Result<BoxSession> {
+        match model {
+            "u2net_custom" => {
+                let Some(path) = options.model_path.as_deref() else {
+                    return Err(RembgError::ModelPathRequired);
+                };
+                if path.to_string_lossy().contains("outside") {
+                    return Err(RembgError::ModelPathOutside(PathBuf::from("/models")));
+                }
+            }
+            "sam" => {
+                if let Some(sam_model) = options.sam_model.as_deref()
+                    && !matches!(
+                        sam_model,
+                        "sam_vit_b_01ec64" | "sam_vit_l_0b3195" | "sam_vit_h_4b8939"
+                    )
+                {
+                    return Err(RembgError::InvalidInput(format!(
+                        "unknown sam_model {sam_model:?}; expected one of sam_vit_b_01ec64, sam_vit_l_0b3195, sam_vit_h_4b8939"
+                    )));
+                }
+            }
+            "atlascloud" | "withoutbg" => {
+                if options.api_key.as_deref().is_none_or(str::is_empty) {
+                    return Err(RembgError::MissingApiKey(format!(
+                        "{model} requires an API key"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(Arc::new(ValidatingSession {
+            model_name: model.to_owned(),
+        }))
+    }
+}
+
+async fn wait_until(label: &str, predicate: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if predicate() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            assert!(false, "condition not reached: {label}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn spawn_server(
@@ -330,7 +461,7 @@ async fn session_cache_is_bounded() {
             &client,
             &base,
             &png,
-            "u2net",
+            "u2net_custom",
             &[("extras", extras.as_str())],
         )
         .await;
@@ -794,7 +925,7 @@ async fn invalid_image_bytes_are_a_client_error() {
     assert_eq!(response.status().as_u16(), 400);
     let detail = json_detail(response).await;
     assert_ne!(detail, "");
-    assert_eq!(factory.created().len(), 1);
+    assert_eq!(factory.created().len(), 0);
     handle.abort();
 }
 
@@ -1222,6 +1353,288 @@ async fn remote_models_and_ui_flag_reflect_in_docs_and_ui() {
     assert!(ui.contains("<option value=\"atlascloud\""));
     assert!(ui.contains("<option value=\"withoutbg\""));
     handle2.abort();
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Cache key normalization, typed error mapping, readiness and backpressure
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_model_ignores_irrelevant_extras_for_cache_key() {
+    let png = tiny_png();
+    let client = client();
+    let (factory, trait_factory) = recording_factory();
+    let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+
+    for extras in [
+        json!({}).to_string(),
+        json!({ "api_key": "random-1" }).to_string(),
+        json!({
+            "api_key": "random-2",
+            "model_path": "a",
+            "model": "some-remote-model",
+            "timeout": 1.0,
+            "poll_timeout": 2.0
+        })
+        .to_string(),
+        json!({ "sam_model": "sam_vit_b_01ec64", "sam_quant": true }).to_string(),
+    ] {
+        let response = post(
+            &client,
+            &base,
+            &png,
+            "u2net",
+            &[("extras", extras.as_str())],
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 200, "extras {extras}");
+    }
+    assert_eq!(factory.created().len(), 1);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_threads_are_applied_to_session_options() {
+    let png = tiny_png();
+    let client = client();
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        threads: Some(3),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    for _ in 0..2 {
+        let response = post(&client, &base, &png, "u2net", &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+    }
+    let created = factory.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].options.threads, Some(3));
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_build_and_prompt_errors_map_to_client_errors() {
+    let png = tiny_png();
+    let client = client();
+    let factory: Arc<dyn SessionFactory> = Arc::new(TypedValidationFactory);
+    let config = ServerConfig {
+        allow_remote_models: true,
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, factory).await;
+
+    // Missing custom model_path -> 422 (not 500).
+    let response = post(&client, &base, &png, "u2net_custom", &[]).await;
+    assert_eq!(response.status().as_u16(), 422);
+    assert_ne!(json_detail(response).await, "");
+
+    // Outside custom model_path -> 400 (not 500).
+    let extras = json!({ "model_path": "/outside/model.onnx" }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "u2net_custom",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(json_detail(response).await.contains("model_path"));
+
+    // Invalid SAM checkpoint -> 400 (not 500).
+    let extras = json!({ "sam_model": "not-a-sam-model" }).to_string();
+    let response = post(&client, &base, &png, "sam", &[("extras", extras.as_str())]).await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert_ne!(json_detail(response).await, "");
+
+    // Invalid SAM prompt -> 400 (not 500), validated during prediction.
+    let extras = json!({ "sam_prompt": [{ "type": "point", "data": [1] }] }).to_string();
+    let response = post(&client, &base, &png, "sam", &[("extras", extras.as_str())]).await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(!json_detail(response).await.is_empty());
+
+    // Valid SAM prompt still succeeds.
+    let extras =
+        json!({ "sam_prompt": [{ "type": "point", "data": [2, 2], "label": 1 }] }).to_string();
+    let response = post(&client, &base, &png, "sam", &[("extras", extras.as_str())]).await;
+    assert_eq!(response.status().as_u16(), 200);
+
+    // Remote models without an API key -> 400 (not 500).
+    for model in ["atlascloud", "withoutbg"] {
+        let response = post(&client, &base, &png, model, &[]).await;
+        assert_eq!(response.status().as_u16(), 400, "model {model}");
+        assert_ne!(json_detail(response).await, "");
+    }
+
+    // Valid remote request with an API key still works.
+    let extras = json!({ "api_key": "test-key" }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "atlascloud",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readyz_and_request_id_headers_are_present() {
+    let client = client();
+    let (_factory, trait_factory) = recording_factory();
+    let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+
+    let response = client.get(format!("{base}/readyz")).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let ready_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    assert!(ready_id.is_some());
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "ready");
+
+    let first = client.get(format!("{base}/healthz")).send().await.unwrap();
+    let first_id = first
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    assert!(first_id.is_some());
+    let second = client.get(format!("{base}/healthz")).send().await.unwrap();
+    let second_id = second
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    assert!(second_id.is_some());
+    assert_ne!(first_id, second_id);
+
+    // Error responses also carry a request id.
+    let response = client
+        .post(format!("{base}/api/remove"))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error());
+    assert!(response.headers().get("x-request-id").is_some());
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_in_flight_rejects_excess_requests_with_503_and_retry_after() {
+    let png = tiny_png();
+    let client = client();
+    let blocking = Arc::new(BlockingFactory::new());
+    let trait_factory: Arc<dyn SessionFactory> = blocking.clone();
+    let config = ServerConfig {
+        max_in_flight: 1,
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let first = {
+        let client = client.clone();
+        let base = base.clone();
+        let png = png.clone();
+        tokio::spawn(async move { post(&client, &base, &png, "u2net", &[]).await })
+    };
+    wait_until("first request entered factory", || blocking.started()).await;
+
+    let response = post(&client, &base, &png, "u2netp", &[]).await;
+    assert_eq!(response.status().as_u16(), 503);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(json_detail(response).await, "Server is busy");
+    assert_eq!(blocking.calls(), 1);
+
+    blocking.release();
+    let first_response = first.await.unwrap();
+    assert_eq!(first_response.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_timeout_returns_504() {
+    let png = tiny_png();
+    let client = client();
+    let blocking = Arc::new(BlockingFactory::new());
+    let trait_factory: Arc<dyn SessionFactory> = blocking.clone();
+    let config = ServerConfig {
+        request_timeout: Duration::from_millis(100),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let response = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(response.status().as_u16(), 504);
+    assert!(!json_detail(response).await.is_empty());
+    blocking.release();
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_pending_build_queue_returns_503() {
+    let png = tiny_png();
+    let client = client();
+    let blocking = Arc::new(BlockingFactory::new());
+    let trait_factory: Arc<dyn SessionFactory> = blocking.clone();
+    let config = ServerConfig {
+        max_sessions: 2,
+        max_pending_sessions: Some(1),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let first = {
+        let client = client.clone();
+        let base = base.clone();
+        let png = png.clone();
+        tokio::spawn(async move {
+            let extras = json!({ "model_path": "a" }).to_string();
+            post(
+                &client,
+                &base,
+                &png,
+                "u2net_custom",
+                &[("extras", extras.as_str())],
+            )
+            .await
+        })
+    };
+    wait_until("first pending build started", || blocking.started()).await;
+
+    let extras = json!({ "model_path": "b" }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "u2net_custom",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 503);
+    assert!(
+        json_detail(response)
+            .await
+            .contains("session build queue is full")
+    );
+    assert_eq!(blocking.calls(), 1);
+
+    blocking.release();
+    let first_response = first.await.unwrap();
+    assert_eq!(first_response.status().as_u16(), 200);
     handle.abort();
 }
 

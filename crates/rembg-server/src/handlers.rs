@@ -3,23 +3,31 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use multer::Multipart;
 use rembg_core::error::RembgError;
-use rembg_core::{ParsedExtras, RemoveOptions, VERSION, parse_bgcolor, parse_extras, remove_bytes};
+use rembg_core::{
+    ParsedExtras, RemoveOptions, VERSION, parse_bgcolor, parse_extras, remove_to_png,
+};
 use serde_json::json;
 
 use crate::AppState;
-use crate::ssrf;
+use crate::ssrf::{self, FetchError};
 
 const MAX_IMAGE_ERROR: &str = "Image exceeds maximum size.";
+
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// After an upload crosses the limit we drain a bounded amount of the rest of
 /// the request body so clients that are still sending a chunked upload can
@@ -29,6 +37,45 @@ const MAX_DRAIN_BYTES: usize = 8 * 1024 * 1024;
 /// `GET /healthz` — liveness probe with the crate version.
 pub async fn healthz() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "version": VERSION }))
+}
+
+/// `GET /readyz` — readiness probe once the HTTP listener is serving.
+pub async fn readyz() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ready" }))
+}
+
+/// Assign a unique `x-request-id` response header and log request completion.
+pub async fn request_id_middleware(request: Request, next: Next) -> Response {
+    let request_id = format!("{:016x}", REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let started = Instant::now();
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    if status.is_server_error() {
+        tracing::warn!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            elapsed_ms,
+            "request failed"
+        );
+    } else {
+        tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            elapsed_ms,
+            "request completed"
+        );
+    }
+    response
 }
 
 /// `GET /api/remove` — fetch an image from a validated URL and remove its
@@ -50,7 +97,11 @@ pub async fn get_remove(State(state): State<AppState>, request: Request) -> Resp
 
     let image = match ssrf::fetch_url(url, state.config.max_image_bytes).await {
         Ok(bytes) => Bytes::from(bytes),
-        Err(error) => return json_error(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => {
+            tracing::warn!(%error, "remote image fetch failed");
+            let status = fetch_error_status(&error);
+            return json_error(status, error.to_string());
+        }
     };
 
     process_image(&state, prepared, image).await
@@ -283,11 +334,14 @@ fn parse_params(
         .map_err(|error| json_error(StatusCode::BAD_REQUEST, rembg_error_detail(&error)))?;
 
     let ParsedExtras {
-        session: session_options,
+        session: mut session_options,
         predict,
         putalpha,
         ..
     } = parsed_extras;
+    if session_options.threads.is_none() {
+        session_options.threads = state.config.threads;
+    }
 
     let remove_options = RemoveOptions {
         alpha_matting,
@@ -339,6 +393,51 @@ fn parse_u8_param(name: &str, raw: Option<&str>, default: u8) -> Result<u8, Stri
 }
 
 async fn process_image(state: &AppState, prepared: PreparedRequest, image: Bytes) -> Response {
+    let _permit = match Arc::clone(&state.in_flight).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return busy_response(),
+    };
+
+    match tokio::time::timeout(
+        state.config.request_timeout,
+        process_image_inner(state, prepared, image),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!("request processing timed out");
+            json_error(StatusCode::GATEWAY_TIMEOUT, "Request timed out.")
+        }
+    }
+}
+
+async fn process_image_inner(
+    state: &AppState,
+    prepared: PreparedRequest,
+    image: Bytes,
+) -> Response {
+    // Decode and validate the image before touching the session cache so a
+    // malformed upload cannot trigger a model download or session build.
+    let decode_input = image.clone();
+    let decoded = match tokio::task::spawn_blocking(move || {
+        rembg_core::image_ops::load_image(decode_input.as_ref())
+    })
+    .await
+    {
+        Ok(Ok(image)) => image,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "image decode failed");
+            return error_response(&error);
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Image decoding task failed: {error}"),
+            );
+        }
+    };
+
     let session = match state
         .cache
         .get(
@@ -350,27 +449,21 @@ async fn process_image(state: &AppState, prepared: PreparedRequest, image: Bytes
     {
         Ok(session) => session,
         Err(error) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                rembg_error_detail(&error),
-            );
+            tracing::warn!(%error, "session creation failed");
+            return error_response(&error);
         }
     };
 
     let options = prepared.remove_options;
-    let result = tokio::task::spawn_blocking(move || {
-        remove_bytes(image.as_ref(), session.as_ref(), &options)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || remove_to_png(&decoded, session.as_ref(), &options))
+            .await;
 
     match result {
         Ok(Ok(bytes)) => png_response(bytes),
         Ok(Err(error)) => {
-            let status = match &error {
-                RembgError::InvalidInput(_) | RembgError::Image(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            json_error(status, rembg_error_detail(&error))
+            tracing::warn!(%error, "background removal failed");
+            error_response(&error)
         }
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -389,6 +482,54 @@ fn png_response(bytes: Vec<u8>) -> Response {
 
 fn too_large() -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, MAX_IMAGE_ERROR).into_response()
+}
+
+fn busy_response() -> Response {
+    let mut response = json_error(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn fetch_error_status(error: &FetchError) -> StatusCode {
+    match error {
+        FetchError::TooLarge
+        | FetchError::Blocked(_)
+        | FetchError::InvalidUrl(_)
+        | FetchError::TooManyRedirects
+        | FetchError::RedirectWithoutLocation => StatusCode::BAD_REQUEST,
+        FetchError::Http(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn error_status(error: &RembgError) -> StatusCode {
+    match error {
+        RembgError::InvalidInput(_)
+        | RembgError::Extras(_)
+        | RembgError::InvalidPrompt(_)
+        | RembgError::ModelPathOutside(_)
+        | RembgError::MissingApiKey(_)
+        | RembgError::Image(_) => StatusCode::BAD_REQUEST,
+        RembgError::ModelPathRequired | RembgError::UnsupportedModel(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        RembgError::Other(message) if message == crate::cache::BUILD_QUEUE_FULL => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn error_response(error: &RembgError) -> Response {
+    let status = error_status(error);
+    let mut response = json_error(status, rembg_error_detail(error));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
