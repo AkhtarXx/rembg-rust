@@ -88,6 +88,10 @@ struct Cli {
     /// Warmup requests sent before the measured run (not counted in the report).
     #[arg(long, default_value_t = 100)]
     warmup: u64,
+    /// Allow warmup failures without failing the run (warmup is still excluded
+    /// from the measured report totals).
+    #[arg(long)]
+    allow_warmup_errors: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +155,20 @@ struct WorkerStats {
     latencies_micros: Vec<u64>,
 }
 
+#[derive(Debug, Default)]
+struct WarmupStats {
+    attempted: u64,
+    ok: u64,
+    non_200: u64,
+    errors: u64,
+}
+
+impl WarmupStats {
+    fn failures(&self) -> u64 {
+        self.non_200.saturating_add(self.errors)
+    }
+}
+
 struct Shared {
     client: Client,
     spec: RequestSpec,
@@ -202,7 +220,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
     });
 
-    run_warmup(&client, &spec, cli.warmup, &stop).await;
+    let warmup_stats = run_warmup(&client, &spec, cli.warmup, &stop).await;
+    let warmup_failures = warmup_stats.failures();
 
     let per_worker_hint = usize::try_from(cli.requests / concurrency as u64)
         .unwrap_or(usize::MAX)
@@ -307,10 +326,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
     println!("{json}");
 
+    let warmup_failed = warmup_failures > 0 && !cli.allow_warmup_errors;
     let ok = completed == cli.requests
         && successes == cli.requests
         && failure_total == 0
         && worker_errors == 0
+        && !warmup_failed
         && !report_write_failed;
     eprintln!(
         "result: completed={completed}/{} successes={successes} failures={failure_total} elapsed={elapsed_secs:.3}s rps={requests_per_sec:.1} bytes={bytes_received}",
@@ -328,6 +349,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         if failure_total > 0 {
             eprintln!("load test FAILED: {failure_total} request failures");
+        }
+        if warmup_failed {
+            eprintln!(
+                "load test FAILED: {warmup_failures} warmup failures (pass --allow-warmup-errors to ignore warmup failures)"
+            );
         }
         if report_write_failed {
             eprintln!("load test FAILED: could not write the report file");
@@ -445,21 +471,23 @@ async fn perform_request(shared: &Shared) -> Outcome {
     }
 }
 
-async fn run_warmup(client: &Client, spec: &RequestSpec, warmup: u64, stop: &AtomicBool) {
+async fn run_warmup(
+    client: &Client,
+    spec: &RequestSpec,
+    warmup: u64,
+    stop: &AtomicBool,
+) -> WarmupStats {
     if warmup == 0 {
-        return;
+        return WarmupStats::default();
     }
     let start = Instant::now();
-    let mut ok = 0u64;
-    let mut non_200 = 0u64;
-    let mut errors = 0u64;
-    let mut attempted = 0u64;
+    let mut stats = WarmupStats::default();
 
     for _ in 0..warmup {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        attempted += 1;
+        stats.attempted += 1;
         let result = client
             .post(&spec.url)
             .header(CONTENT_TYPE, spec.content_type.clone())
@@ -472,30 +500,36 @@ async fn run_warmup(client: &Client, spec: &RequestSpec, warmup: u64, stop: &Ato
                 match response.bytes().await {
                     Ok(_) => {
                         if status == 200 {
-                            ok += 1;
+                            stats.ok += 1;
                         } else {
-                            non_200 += 1;
+                            stats.non_200 += 1;
                         }
                     }
                     Err(error) => {
-                        errors += 1;
-                        if errors <= 3 {
+                        stats.errors += 1;
+                        if stats.errors <= 3 {
                             eprintln!("warmup: response read error: {error}");
                         }
-                        if errors >= 3 {
-                            eprintln!("warmup: stopping early after {errors} transport errors");
+                        if stats.errors >= 3 {
+                            eprintln!(
+                                "warmup: stopping early after {} transport errors",
+                                stats.errors
+                            );
                             break;
                         }
                     }
                 }
             }
             Err(error) => {
-                errors += 1;
-                if errors <= 3 {
+                stats.errors += 1;
+                if stats.errors <= 3 {
                     eprintln!("warmup: request error: {error}");
                 }
-                if errors >= 3 {
-                    eprintln!("warmup: stopping early after {errors} transport errors");
+                if stats.errors >= 3 {
+                    eprintln!(
+                        "warmup: stopping early after {} transport errors",
+                        stats.errors
+                    );
                     break;
                 }
             }
@@ -503,9 +537,15 @@ async fn run_warmup(client: &Client, spec: &RequestSpec, warmup: u64, stop: &Ato
     }
 
     eprintln!(
-        "warmup: {ok} ok, {non_200} non-200, {errors} transport errors ({attempted}/{warmup} attempted) in {:.3}s",
+        "warmup: {} ok, {} non-200, {} transport errors ({}/{} attempted) in {:.3}s",
+        stats.ok,
+        stats.non_200,
+        stats.errors,
+        stats.attempted,
+        warmup,
         start.elapsed().as_secs_f64()
     );
+    stats
 }
 
 fn build_request_spec(cli: &Cli) -> Result<RequestSpec> {

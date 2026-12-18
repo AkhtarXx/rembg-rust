@@ -21,10 +21,12 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -32,68 +34,141 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Install Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run Clippy on library and binary targets
         run: cargo clippy --workspace --lib --bins --locked -- -D warnings -A clippy::pedantic
       - name: Check test targets with Clippy
         run: cargo clippy --workspace --all-targets --locked
 
+  msrv:
+    name: MSRV (Rust 1.92.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.92.0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.92.0
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check workspace on MSRV
+        run: cargo +1.92.0 check --workspace --all-targets --locked
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os:
           - ubuntu-latest
           - windows-latest
+          # macos-14 is the arm64 (aarch64-apple-darwin) runner.
+          - macos-14
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
   build:
     name: Release build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Install Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
   docker:
     name: Docker build
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: build
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build CPU image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
           push: false
           load: true
           tags: rembg:ci
-      - name: Smoke test image
+      - name: Smoke test CLI entrypoint
         run: docker run --rm rembg:ci --version
+      - name: Smoke test HTTP API with tiny ONNX model
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          container=rembg-ci-smoke
+          cleanup() {
+            docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name "$container" \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -p 127.0.0.1:7000:7000 \
+            -v "$PWD/tests/fixtures/onnx:/data/rembg/models/u2net_custom:ro" \
+            -e REMBG_HOME=/data/rembg \
+            rembg:ci
+
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:7000/healthz >/tmp/rembg-healthz.json; then
+              ready=1
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$container")" != "true" ]; then
+              echo "container exited before becoming ready" >&2
+              docker logs "$container" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "server did not become ready in time" >&2
+            docker logs "$container" >&2 || true
+            exit 1
+          fi
+          cat /tmp/rembg-healthz.json
+          grep -q '"status":"ok"' /tmp/rembg-healthz.json
+
+          extras='%7B%22model_path%22%3A%22%2Fdata%2Frembg%2Fmodels%2Fu2net_custom%2Ftiny_u2net.onnx%22%7D'
+          curl -fsS -F model=u2net_custom -F file=@tests/fixtures/tiny.png \
+            "http://127.0.0.1:7000/api/remove?extras=$extras" \
+            -o /tmp/rembg-smoke.png
+          test "$(od -An -tx1 -N8 /tmp/rembg-smoke.png | tr -d ' \n')" = "89504e470d0a1a0a"
+          test "$(wc -c < /tmp/rembg-smoke.png)" -gt 8
+          echo "HTTP API smoke test passed: $(wc -c < /tmp/rembg-smoke.png) byte PNG"

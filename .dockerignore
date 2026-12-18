@@ -70,3 +70,15 @@ docker-compose.yml
 !Cargo.lock
 !rust-toolchain.toml
 !crates
+
+# Tests, docs, and examples are not needed to build the image
+*.md
+CITATION.cff
+clippy.toml
+rustfmt.toml
+.markdownlint.yaml
+docs/
+examples/
+scripts/
+tests/
+crates/*/tests/

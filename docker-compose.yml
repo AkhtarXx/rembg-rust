@@ -6,6 +6,14 @@
 # Models are stored in the named volume `rembg_models` mounted at /data/rembg.
 # Pre-download a model with:
 #   docker compose run --rm rembg d bria-rmbg
+#
+# The service binds to 127.0.0.1:${PUBLIC_PORT:-7000} on the host by default.
+# Set PUBLIC_PORT to change the host port, and edit the port mapping if you
+# intentionally need to listen on another interface.
+#
+# The slim runtime image has no curl or wget, so no container HEALTHCHECK is
+# defined. Probe the liveness endpoint from the host:
+#   curl -fsS http://127.0.0.1:${PUBLIC_PORT:-7000}/healthz
 
 services:
   rembg:
@@ -13,13 +21,26 @@ services:
       context: .
       dockerfile: Dockerfile
     image: rembg:local
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "7000:7000"
+      - "127.0.0.1:${PUBLIC_PORT:-7000}:7000"
     volumes:
       - rembg_models:/data/rembg
     environment:
       REMBG_HOME: /data/rembg
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4g
 
   # Optional NVIDIA CUDA/cuDNN GPU service. Uncomment after building or
   # pulling the GPU image and ensure the NVIDIA Container Toolkit is installed.
@@ -29,8 +50,16 @@ services:
   #     context: .
   #     dockerfile: Dockerfile_nvidia_cuda_cudnn_gpu
   #   image: rembg-nvidia-cuda-cudnn-gpu:local
+  #   init: true
+  #   read_only: true
+  #   tmpfs:
+  #     - /tmp
+  #   cap_drop:
+  #     - ALL
+  #   security_opt:
+  #     - no-new-privileges:true
   #   ports:
-  #     - "7000:7000"
+  #     - "127.0.0.1:${PUBLIC_PORT:-7000}:7000"
   #   volumes:
   #     - rembg_models:/data/rembg
   #   environment:
@@ -38,6 +67,9 @@ services:
   #   restart: unless-stopped
   #   deploy:
   #     resources:
+  #       limits:
+  #         cpus: "4.0"
+  #         memory: 8g
   #       reservations:
   #         devices:
   #           - driver: nvidia

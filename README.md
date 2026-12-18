@@ -38,8 +38,8 @@ options.
 
 ## Requirements
 
-- Rust 1.92 or newer. The repository pins the stable toolchain with `rustfmt`
-  and `clippy` components in `rust-toolchain.toml`.
+- Rust 1.92 or newer. `rust-toolchain.toml` selects the stable channel with
+  `rustfmt` and `clippy` components; the Docker images pin Rust 1.100.1.
 - A C/C++ toolchain and linker. On Debian/Ubuntu install `pkg-config`,
   `libssl-dev` (used by the build-time downloader in `ort-sys`), and `cmake`
   (used by some TLS dependency builds). `protoc` is vendored by
@@ -47,41 +47,49 @@ options.
 - ONNX Runtime is handled by the `ort` crate. Its default features download
   prebuilt ONNX Runtime binaries during the first build, so network access is
   needed for the initial build and a system ONNX Runtime installation is not
-  required.
+  required. Prebuilt ONNX Runtime 1.31 archives cover
+  `x86_64-unknown-linux-gnu` (glibc >= 2.38 with matching libstdc++),
+  `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and
+  `aarch64-apple-darwin`. x86_64 macOS and musl targets are not supported by
+  the prebuilt archives; supply a compatible ONNX Runtime build with
+  `ORT_LIB_PATH` or `ORT_LIB_LOCATION` (or build ONNX Runtime from source) for
+  those targets.
 - Model weights are downloaded on first use (or ahead of time with `rembg d`)
   into `$REMBG_HOME/models/`. Large models need several gigabytes of free disk
   space; for example, `bria-rmbg` is about 1.02 GB and `ben3` is about 434 MB.
 - GPU builds need a CUDA/cuDNN runtime compatible with ONNX Runtime; see
   [Docker](#docker) and the NVIDIA Dockerfile.
 - Supported input image formats are PNG, JPEG, GIF, WebP, BMP, TIFF, TGA, PNM,
-  ICO, and QOI. Output is always PNG.
+  ICO, and QOI. Output is always PNG. TGA has no magic signature, so
+  `remove_bytes` and the HTTP API cannot detect it by content; the batch `p`
+  command falls back to TGA decoding when it recognizes the file.
 
 ## Installation
 
 Build the release binary from the workspace:
 
 ```bash
-cargo build --release -p rembg-cli
+cargo build --release -p rembg-cli --locked
 ```
 
 The binary is written to `target/release/rembg` on Unix-like systems and
 `target\release\rembg.exe` on Windows. To build every workspace crate instead:
 
 ```bash
-cargo build --release --workspace
+cargo build --release --workspace --locked
 ```
 
 Install the `rembg` binary into your Cargo bin directory:
 
 ```bash
-cargo install --path crates/rembg-cli
+cargo install --path crates/rembg-cli --locked
 ```
 
 Build with CUDA support (the `rembg-cli` `cuda` feature forwards to
 `rembg-core/cuda`):
 
 ```bash
-cargo build --release -p rembg-cli --features cuda
+cargo build --release -p rembg-cli --features cuda --locked
 ```
 
 `rembg-core` also exposes `rocm`, `directml`, and `openvino` features for the
@@ -299,8 +307,8 @@ compatibility.
 ### rembg `s`
 
 Start the HTTP server. The API documentation is served at
-`http://localhost:7000/api`, the OpenAPI schema at `/openapi.json`, and the
-browser UI at `/`.
+`http://localhost:7000/api`, the OpenAPI schema at `/openapi.json`, the
+browser UI at `/`, and a lightweight liveness probe at `/healthz`.
 
 ```bash
 rembg s --host 0.0.0.0 --port 7000 --log_level info
@@ -314,7 +322,7 @@ rembg s --max-sessions 4
 | `-p`, `--port <PORT>` | `7000` | Port to listen on |
 | `-h`, `--host <HOST>` | `0.0.0.0` | Host/interface to bind |
 | `-l`, `--log_level <LEVEL>` | `info` | Log level |
-| `-t`, `--threads <N>` | unset | Inference/worker thread limit |
+| `-t`, `--threads <N>` | unset | ONNX Runtime inference thread hint; `OMP_NUM_THREADS` is used as the fallback when unset |
 | `--no-ui` | off | Disable the browser UI at `/` |
 | `--allow-remote-models` | off | Allow `withoutbg` and `atlascloud` in requests |
 | `--max-sessions <N>` | `8` | Maximum number of model sessions kept loaded |
@@ -389,6 +397,7 @@ Start the server with `rembg s`. The default address is
 | `POST` | `/api/remove` | Remove the background from an image uploaded as multipart field `file` |
 | `GET` | `/api` | Interactive API documentation |
 | `GET` | `/openapi.json` | OpenAPI schema |
+| `GET` | `/healthz` | Liveness probe returning `{"status":"ok","version":"..."}` |
 | `GET` | `/` | Browser UI (disabled with `--no-ui`) |
 
 Successful removal responses are PNG bytes with `Content-Type: image/png`.
@@ -615,8 +624,9 @@ session. Its checkpoints are downloaded on first use into
 | `REMBG_HOME` | Root directory for rembg data. Models live under `$REMBG_HOME/models/<model>/`. Defaults to `$XDG_DATA_HOME/rembg` if `XDG_DATA_HOME` is set, otherwise `~/.rembg`. |
 | `XDG_DATA_HOME` | Base data directory used when `REMBG_HOME` is not set. The current home becomes `$XDG_DATA_HOME/rembg` and the legacy home becomes `$XDG_DATA_HOME/.u2net`. |
 | `U2NET_HOME` | Deprecated. Still honored and takes precedence over `REMBG_HOME` when set, so existing setups keep working. Prefer `REMBG_HOME`. |
+| `REMBG_DEFAULT_MODEL` | Default model for HTTP server requests that omit `model`. Must be an allowed model name for the server configuration (local models, or remote models when `--allow-remote-models` is set); empty or invalid values fall back to `bria-rmbg`. |
 | `MODEL_CHECKSUM_DISABLED` | When set (for example `MODEL_CHECKSUM_DISABLED=1`), disables hash verification for downloaded models. Useful for using custom or converted model files without rembg re-downloading the originals. |
-| `OMP_NUM_THREADS` | Number of threads used by ONNX Runtime for inference when threads are not explicitly configured. |
+| `OMP_NUM_THREADS` | Number of threads used by ONNX Runtime for inference when threads are not explicitly configured (for example when `rembg s` is run without `--threads`). |
 | `WITHOUTBG_API_KEY` | API key for the `withoutbg` cloud session. [Get 50 free credits with signup](https://withoutbg.com/signup?ref=rembg&utm_medium=readme&utm_content=env). |
 | `ATLASCLOUD_API_KEY` | API key for the `atlascloud` cloud session. |
 | `ATLASCLOUD_MODEL` | Atlas Cloud model used by the `atlascloud` session. Defaults to `midjourney/v8.2/remove-background`. |
@@ -630,18 +640,18 @@ Each model gets its own directory under `$REMBG_HOME/models/`:
 
 ```text
 $REMBG_HOME/
-â””â”€â”€ models/
-    â”œâ”€â”€ u2net/
-    â”‚   â””â”€â”€ u2net.onnx
-    â”œâ”€â”€ birefnet-general/
-    â”‚   â””â”€â”€ birefnet-general.onnx
-    â”œâ”€â”€ birefnet-general-fp16/
-    â”‚   â””â”€â”€ birefnet-general-fp16.onnx
-    â”œâ”€â”€ sam/
-    â”‚   â”œâ”€â”€ sam_vit_b_01ec64.encoder.onnx
-    â”‚   â””â”€â”€ sam_vit_b_01ec64.decoder.onnx
-    â””â”€â”€ vitmatte/
-        â””â”€â”€ vitmatte-small-distinctions-646.onnx
+└── models/
+    ├── u2net/
+    │   └── u2net.onnx
+    ├── birefnet-general/
+    │   └── birefnet-general.onnx
+    ├── birefnet-general-fp16/
+    │   └── birefnet-general-fp16.onnx
+    ├── sam/
+    │   ├── sam_vit_b_01ec64.encoder.onnx
+    │   └── sam_vit_b_01ec64.decoder.onnx
+    └── vitmatte/
+        └── vitmatte-small-distinctions-646.onnx
 ```
 
 Earlier versions put every model directly in `~/.u2net/` (or `$U2NET_HOME`),
@@ -733,7 +743,10 @@ expanded before validation.
   disables credentials, so browser cookies and ambient credentials are not
   exposed.
 - **Docker.** The container images run as a non-root user and store models in
-  the `/data/rembg` volume (`REMBG_HOME=/data/rembg`).
+  the `/data/rembg` volume (`REMBG_HOME=/data/rembg`). `docker-compose.yml`
+  additionally uses a read-only root filesystem with a `/tmp` tmpfs, drops all
+  capabilities, sets `no-new-privileges`, enables `init`, applies CPU/memory
+  limits, and binds to `127.0.0.1` by default.
 - **Secrets.** Do not commit API keys, `.env` files, or model credentials. Pass
   keys through environment variables or request extras and keep
   `--allow-remote-models` disabled on public servers.
@@ -779,6 +792,18 @@ Or use Docker Compose (CPU service plus a commented GPU service):
 
 ```bash
 docker compose up --build
+```
+
+The compose service runs with a read-only root filesystem, a writable
+`/data/rembg` volume, a `/tmp` tmpfs, `init`, all capabilities dropped,
+`no-new-privileges`, and resource limits (2 CPUs, 4 GB memory). It binds to
+`127.0.0.1:${PUBLIC_PORT:-7000}` by default; set `PUBLIC_PORT` to change the
+host port, and edit the port mapping if you need another interface. The slim
+runtime image does not include `curl` or `wget`, so no container `HEALTHCHECK`
+is defined; probe `GET /healthz` from the host, for example:
+
+```bash
+curl -fsS http://127.0.0.1:7000/healthz
 ```
 
 The container runs as a non-root user. When bind-mounting a host directory
@@ -856,39 +881,42 @@ short:
    [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) for the exact command line,
    tuning, and reporting instructions).
 
-A real 500,000-request run with real ONNX inference has been executed
-(500,000/500,000 successes, 0 failures, 358.9 req/s); see
+A real 500,000-request tiny-model stability soak with real ONNX inference has
+been executed (500,000/500,000 successes, 0 failures, 358.9 req/s); see
 [BENCHMARKS.md](BENCHMARKS.md) for the full results, container comparison and
-reproduction notes. A 1,000,000-request run uses the same script with its
-default parameters and has not been run yet.
+reproduction notes. It verifies HTTP/pipeline stability rather than production
+model throughput. A 1,000,000-request run uses the same script with its default
+parameters and has not been run yet.
 
 ### Continuous integration
 
 The Rust CI workflow is `.github/workflows/ci.yml`. It runs formatting,
-Clippy with warnings denied, the test matrix on Ubuntu and Windows, a release
-build, and a Docker build with a `rembg --version` smoke test.
+Clippy (warnings denied for library and binary targets), an MSRV check on Rust
+1.92.0, the test matrix on Ubuntu, Windows, and macOS 14 (arm64), a release
+build, and a Docker build with a CLI `rembg --version` smoke test plus an HTTP
+API smoke test using the checked-in tiny ONNX model.
 
 ## Project structure
 
 ```text
 .
-â”œâ”€â”€ crates/
-â”‚   â”œâ”€â”€ rembg-core/       Core library: sessions, models, downloads, image ops, matting, SAM, ViTMatte, remote APIs
-â”‚   â”œâ”€â”€ rembg-server/     Axum HTTP server: /api/remove, docs, OpenAPI, UI, SSRF protection, session cache
-â”‚   â”œâ”€â”€ rembg-cli/        `rembg` binary: i, p, b, s, d, m subcommands
-â”‚   â””â”€â”€ rembg-loadtest/   HTTP load generator for large-scale verification
-â”œâ”€â”€ docs/
-â”‚   â”œâ”€â”€ ARCHITECTURE.md   Workspace architecture and module map
-â”‚   â””â”€â”€ LOAD_TESTING.md   Load test procedure and reporting
-â”‚   â””â”€â”€ BENCHMARKS.md       Measured parity, load-test and container benchmark results
-â”œâ”€â”€ examples/             Sample input images and expected cutouts
-â”œâ”€â”€ Dockerfile            CPU Docker image
-â”œâ”€â”€ Dockerfile_nvidia_cuda_cudnn_gpu
-â”œâ”€â”€ docker-compose.yml    CPU service with an optional commented GPU service
-â”œâ”€â”€ Cargo.toml            Workspace manifest
-â”œâ”€â”€ LICENSE.txt           MIT license
-â”œâ”€â”€ README.md             This file
-â””â”€â”€ USAGE.md              Rust library usage examples
+├── crates/
+│   ├── rembg-core/       Core library: sessions, models, downloads, image ops, matting, SAM, ViTMatte, remote APIs
+│   ├── rembg-server/     Axum HTTP server: /api/remove, docs, OpenAPI, UI, SSRF protection, session cache
+│   ├── rembg-cli/        `rembg` binary: i, p, b, s, d, m subcommands
+│   └── rembg-loadtest/   HTTP load generator for large-scale verification
+├── docs/
+│   ├── ARCHITECTURE.md   Workspace architecture and module map
+│   └── LOAD_TESTING.md   Load test procedure and reporting
+├── examples/             Sample input images and expected cutouts
+├── Dockerfile            CPU Docker image
+├── Dockerfile_nvidia_cuda_cudnn_gpu
+├── docker-compose.yml    CPU service with an optional commented GPU service
+├── Cargo.toml            Workspace manifest
+├── BENCHMARKS.md         Measured parity, load-test and container benchmark results
+├── LICENSE.txt           MIT license
+├── README.md             This file
+└── USAGE.md              Rust library usage examples
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate and module map.
@@ -902,15 +930,16 @@ Rust implementation keeps the observable contracts of the Python tool:
   including the default `bria-rmbg` model, `-x` extras, `-bgc` background
   color, watch mode, usage-cost confirmation, and `--version`/`-V`.
 - **HTTP API.** The same `/api/remove` GET and POST endpoints, `/api` docs,
-  `/openapi.json`, `/` UI, query/form parameters, CORS behavior, upload limit,
+  `/openapi.json`, `/healthz`, `/` UI, query/form parameters, CORS behavior,
+  upload limit,
   SSRF protections, remote-model opt-in, and bounded session cache. The server
   is implemented with Axum instead of FastAPI/Gradio, and the UI is built into
   the server without a Python runtime.
 - **Model registry and storage.** The same 24 registered model names, model
   URLs, checksums, per-model layout, legacy `~/.u2net` fallback, environment
   variables (`REMBG_HOME`, `XDG_DATA_HOME`, `U2NET_HOME`,
-  `MODEL_CHECKSUM_DISABLED`, `OMP_NUM_THREADS`, cloud API variables, and CA
-  bundle variables), and `rembg m` migration behavior.
+  `REMBG_DEFAULT_MODEL`, `MODEL_CHECKSUM_DISABLED`, `OMP_NUM_THREADS`, cloud
+  API variables, and CA bundle variables), and `rembg m` migration behavior.
 - **Library API.** Python's `remove()` and `new_session()` map to
   `rembg_core::remove_image`, `remove_bytes`, `remove_to_png`, and
   `new_session`. Options are passed with `RemoveOptions`, `SessionOptions`,
@@ -929,15 +958,17 @@ Rust implementation keeps the observable contracts of the Python tool:
   `DynamicImage` loaded elsewhere (for example `image::open`), apply EXIF
   orientation yourself or load with `image_ops::load_image_file` if
   orientation matters.
-- **Extras and errors.** Unknown extras keys, invalid `bgc`, unknown model
-  names, and invalid SAM/ViTMatte settings are rejected with explicit errors
-  before model loading, matching the Python hardening behavior.
+- **Extras and errors.** Unknown extras keys, malformed extras, invalid
+  `bgc`, and unknown model names are rejected with explicit errors before model
+  loading. Invalid `sam_model` and `vitmatte_model` names are also rejected
+  with explicit errors, but validation may happen during session build or when
+  ViTMatte runs rather than at initial argument parsing.
 
 To migrate an existing Python setup, keep your model directory (`REMBG_HOME` or
 legacy `~/.u2net`) and run `rembg m --dry-run` before migrating files. Replace
-`pip install "rembg[cpu,cli]"` with a Cargo build or `cargo install --path
-crates/rembg-cli`, and replace Python API calls with the Rust examples in
-[USAGE.md](USAGE.md).
+`pip install "rembg[cpu,cli]"` with a Cargo build or
+`cargo install --path crates/rembg-cli --locked`, and replace Python API calls
+with the Rust examples in [USAGE.md](USAGE.md).
 
 ## License
 
