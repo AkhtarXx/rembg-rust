@@ -198,7 +198,13 @@ pub fn apply_background_color(img: &RgbaImage, color: [u8; 4]) -> RgbaImage {
 /// Convenience helper returning the RGB image normalized to `[0, 1]`.
 pub fn rgb_to_normalized(rgb: &RgbImage) -> Vec<[f32; 3]> {
     rgb.pixels()
-        .map(|Rgb([r, g, b])| [f32::from(*r) / 255.0, f32::from(*g) / 255.0, f32::from(*b) / 255.0])
+        .map(|Rgb([r, g, b])| {
+            [
+                f32::from(*r) / 255.0,
+                f32::from(*g) / 255.0,
+                f32::from(*b) / 255.0,
+            ]
+        })
         .collect()
 }
 

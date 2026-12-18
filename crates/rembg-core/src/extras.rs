@@ -95,8 +95,8 @@ pub fn parse_extras(raw: Option<&str>) -> Result<ParsedExtras> {
         return Ok(ParsedExtras::default());
     };
 
-    let value: Value =
-        serde_json::from_str(raw).map_err(|_| RembgError::Extras("extras must be valid JSON.".into()))?;
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|_| RembgError::Extras("extras must be valid JSON.".into()))?;
     let Value::Object(map) = value else {
         return Err(RembgError::Extras("extras must be a JSON object.".into()));
     };
@@ -157,7 +157,8 @@ pub fn parse_bgcolor(raw: Option<&str>) -> Result<Option<[u8; 4]>> {
         return Ok(None);
     };
 
-    let parts: std::result::Result<Vec<i64>, _> = raw.split(',').map(|p| p.trim().parse::<i64>()).collect();
+    let parts: std::result::Result<Vec<i64>, _> =
+        raw.split(',').map(|p| p.trim().parse::<i64>()).collect();
     let parts = parts.map_err(|_| {
         RembgError::InvalidInput(
             "bgc must be comma separated integers, e.g. 255,255,255,255.".into(),

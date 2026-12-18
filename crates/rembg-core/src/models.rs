@@ -648,7 +648,7 @@ fn cloth_seg_masks(
     target_h: u32,
     predict: &PredictOptions,
 ) -> Result<Vec<Mask>> {
-    if output.is_empty() || output.len() % 4 != 0 {
+    if output.is_empty() || !output.len().is_multiple_of(4) {
         return Err(RembgError::InvalidInput(format!(
             "cloth segmentation output has {} values, expected 4 channels",
             output.len()
@@ -677,7 +677,7 @@ fn cloth_seg_masks(
         let pixel_count = output.len() / 4;
         if pixel_count == target_pixels {
             (target_w, target_h, pixel_count)
-        } else if size > 0 && pixel_count % size == 0 {
+        } else if size > 0 && pixel_count.is_multiple_of(size) {
             let height = pixel_count / size;
             if height == 0 {
                 return Err(RembgError::InvalidInput(

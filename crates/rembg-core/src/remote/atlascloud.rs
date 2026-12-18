@@ -255,15 +255,15 @@ impl AtlasCloudSession {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            if let Some(outputs) = result.get("outputs").and_then(Value::as_array) {
-                if !outputs.is_empty() {
-                    if let Some(url) = outputs.iter().find_map(Value::as_str) {
-                        return Ok(url.to_owned());
-                    }
-                    return Err(RembgError::Remote(
-                        "atlascloud prediction outputs did not contain an output URL".into(),
-                    ));
+            if let Some(outputs) = result.get("outputs").and_then(Value::as_array)
+                && !outputs.is_empty()
+            {
+                if let Some(url) = outputs.iter().find_map(Value::as_str) {
+                    return Ok(url.to_owned());
                 }
+                return Err(RembgError::Remote(
+                    "atlascloud prediction outputs did not contain an output URL".into(),
+                ));
             }
 
             let status = result
@@ -277,7 +277,7 @@ impl AtlasCloudSession {
             ) {
                 let detail = match result.get("error") {
                     Some(Value::String(message)) if !message.is_empty() => message.clone(),
-                    Some(Value::Null) | None | Some(Value::Bool(false)) => {
+                    None | Some(Value::Null | Value::Bool(false)) => {
                         "no error detail returned".to_owned()
                     }
                     Some(other) => other.to_string(),
@@ -322,9 +322,7 @@ impl AtlasCloudSession {
     }
 
     fn fetch(&self, url: &str) -> Result<Vec<u8>> {
-        let is_https = url::Url::parse(url)
-            .map(|parsed| parsed.scheme() == "https")
-            .unwrap_or(false);
+        let is_https = url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https");
         if !is_https && !self.allow_http_output {
             return Err(RembgError::Remote(format!(
                 "atlascloud returned a non-https output URL: {url}"
@@ -362,7 +360,7 @@ impl std::fmt::Debug for AtlasCloudSession {
 }
 
 impl Session for AtlasCloudSession {
-    fn model_name(&self) -> &str {
+    fn model_name(&self) -> &'static str {
         "atlascloud"
     }
 
@@ -480,12 +478,11 @@ fn encode_upload_png(image: &DynamicImage) -> Result<Vec<u8>> {
 }
 
 fn parse_error_detail(raw: &str) -> String {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
-        if let Some(Value::String(message)) = map.get("message") {
-            if !message.is_empty() {
-                return message.clone();
-            }
-        }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+        && let Some(Value::String(message)) = map.get("message")
+        && !message.is_empty()
+    {
+        return message.clone();
     }
     raw.to_owned()
 }

@@ -35,7 +35,9 @@ fn copy_fixture(source: &Path, destination: &Path) {
 
 /// Run `body` with a clean, isolated rembg home directory.
 fn with_home<T>(body: impl FnOnce(&Path) -> T) -> T {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("create home");
@@ -131,13 +133,12 @@ fn tiny_vitmatte_refines_a_mask_end_to_end() {
                 mask.put_pixel(x, y, Luma([v]));
             }
         }
-        let alpha = vitmatte::vitmatte_alpha(&image, &mask, None, 240, 10, 10)
-            .expect("run tiny vitmatte");
+        let alpha =
+            vitmatte::vitmatte_alpha(&image, &mask, None, 240, 10, 10).expect("run tiny vitmatte");
         assert_eq!(alpha.dimensions(), (64, 64));
         assert_eq!(alpha.get_pixel(32, 32)[0], 255);
         assert_eq!(alpha.get_pixel(0, 0)[0], 0);
-        let unique: std::collections::BTreeSet<u8> =
-            alpha.pixels().map(|p| p[0]).collect();
+        let unique: std::collections::BTreeSet<u8> = alpha.pixels().map(|p| p[0]).collect();
         assert!(
             unique.iter().any(|&v| v > 0 && v < 255),
             "trimap unknown band should be present, got {unique:?}"
@@ -157,18 +158,15 @@ fn tiny_sam_session_prepares_and_predicts() {
             &fixture("onnx/tiny_sam_decoder.onnx"),
             &sam_dir.join("sam_vit_b_01ec64.decoder.onnx"),
         );
-        let session = rembg_core::sam::SamSession::new(&SessionOptions::default())
-            .expect("load tiny sam");
+        let session =
+            rembg_core::sam::SamSession::new(&SessionOptions::default()).expect("load tiny sam");
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(40, 30, |x, y| {
             Rgb([(x * 5) as u8 + 20, (y * 7) as u8 + 20, 100])
         }));
 
-        let masks = rembg_core::session::Session::predict(
-            &session,
-            &image,
-            &PredictOptions::default(),
-        )
-        .expect("default sam prompt");
+        let masks =
+            rembg_core::session::Session::predict(&session, &image, &PredictOptions::default())
+                .expect("default sam prompt");
         assert_eq!(masks.len(), 1);
         assert_eq!(masks[0].dimensions(), (40, 30));
         assert!(masks[0].pixels().all(|p| p[0] == 255));

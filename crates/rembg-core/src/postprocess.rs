@@ -5,7 +5,7 @@ use image::GrayImage;
 /// Erosion footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErodeStructure {
-    /// 3x3 cross (SciPy's default connectivity-1 structure).
+    /// 3x3 cross (`SciPy`'s default connectivity-1 structure).
     Cross,
     /// `n x n` square of ones.
     Square(usize),
@@ -13,7 +13,7 @@ pub enum ErodeStructure {
 
 /// Build the `(dy, dx)` offsets of an erosion footprint relative to its origin.
 ///
-/// SciPy places the origin of an `n x n` structure at index `n / 2`, so an
+/// `SciPy` places the origin of an `n x n` structure at index `n / 2`, so an
 /// even-sized square spans offsets `-(n / 2)..=n - 1 - (n / 2)`.
 fn erosion_offsets(structure: ErodeStructure) -> Vec<(isize, isize)> {
     match structure {
@@ -32,8 +32,7 @@ fn erosion_offsets(structure: ErodeStructure) -> Vec<(isize, isize)> {
 }
 
 fn gray_from_buffer(width: u32, height: u32, buffer: Vec<u8>) -> GrayImage {
-    GrayImage::from_raw(width, height, buffer)
-        .unwrap_or_else(|| GrayImage::new(width, height))
+    GrayImage::from_raw(width, height, buffer).unwrap_or_else(|| GrayImage::new(width, height))
 }
 
 /// Binary erosion of a mask. Foreground is `true` where the pixel is non-zero.
@@ -84,7 +83,7 @@ pub fn binary_erosion(
     gray_from_buffer(width, height, output)
 }
 
-/// Build the three-valued trimap ViTMatte and closed-form matting expect.
+/// Build the three-valued trimap `ViTMatte` and closed-form matting expect.
 ///
 /// 255 is definite foreground, 0 definite background, 128 unknown. Both known
 /// regions are eroded by `erode_size` (or a 3x3 cross when `erode_size <= 0`).
@@ -150,7 +149,7 @@ pub fn trimap_from_mask(
     gray_from_buffer(width, height, trimap)
 }
 
-/// Map an index outside `[0, len)` back inside using SciPy's `reflect` mode
+/// Map an index outside `[0, len)` back inside using `SciPy`'s `reflect` mode
 /// (half-sample symmetric, equivalent to `numpy.pad(..., mode="symmetric")`).
 fn reflect_index(index: isize, len: usize) -> usize {
     debug_assert!(len > 0);
@@ -163,12 +162,7 @@ fn reflect_index(index: isize, len: usize) -> usize {
     reflected as usize
 }
 
-fn grey_erosion(
-    source: &[u8],
-    width: usize,
-    height: usize,
-    offsets: &[(isize, isize)],
-) -> Vec<u8> {
+fn grey_erosion(source: &[u8], width: usize, height: usize, offsets: &[(isize, isize)]) -> Vec<u8> {
     let mut output = vec![0u8; width * height];
     for y in 0..height {
         for x in 0..width {

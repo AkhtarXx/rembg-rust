@@ -20,7 +20,6 @@ directml = ["rembg-core/directml"]
 openvino = ["rembg-core/openvino"]
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 image.workspace = true
 indicatif.workspace = true

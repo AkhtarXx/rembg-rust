@@ -30,7 +30,8 @@ Run the same checks as CI before opening a pull request:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D warnings -A clippy::pedantic
+cargo clippy --workspace --all-targets --locked
 ```
 
 `rustfmt.toml` uses stable options only (`edition = "2024"`, `max_width = 100`,

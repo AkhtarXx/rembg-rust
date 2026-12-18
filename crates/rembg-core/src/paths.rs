@@ -42,15 +42,15 @@ pub fn expand_user(path: &str) -> PathBuf {
         return home.unwrap_or_else(|| PathBuf::from(path));
     }
 
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        if let Some(home) = home {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return if rest.is_empty() {
-                home
-            } else {
-                home.join(rest)
-            };
-        }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        && let Some(home) = home
+    {
+        let rest = rest.trim_start_matches(['/', '\\']);
+        return if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        };
     }
 
     PathBuf::from(path)

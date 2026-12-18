@@ -96,11 +96,11 @@ pub fn remove_image(
         image_ops::concat_v_multi(cutouts)
     };
 
-    if let Some(color) = options.bgcolor {
-        if !options.only_mask {
-            let rgba = cutout.to_rgba8();
-            cutout = DynamicImage::ImageRgba8(cutout::apply_background_color(&rgba, color));
-        }
+    if let Some(color) = options.bgcolor
+        && !options.only_mask
+    {
+        let rgba = cutout.to_rgba8();
+        cutout = DynamicImage::ImageRgba8(cutout::apply_background_color(&rgba, color));
     }
 
     Ok(cutout)

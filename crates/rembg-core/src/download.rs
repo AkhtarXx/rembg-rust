@@ -265,12 +265,12 @@ pub fn retrieve(
             Ok(0) => break,
             Ok(read) => read,
             Err(err) => {
-                if let Some(total) = total {
-                    if received < total {
-                        return Err(RembgError::Download(format!(
-                            "Download of {url} ended early: got {received} of {total} bytes: {err}"
-                        )));
-                    }
+                if let Some(total) = total
+                    && received < total
+                {
+                    return Err(RembgError::Download(format!(
+                        "Download of {url} ended early: got {received} of {total} bytes: {err}"
+                    )));
                 }
                 return Err(RembgError::Download(format!(
                     "failed to read download from '{url}': {err}"
@@ -287,12 +287,12 @@ pub fn retrieve(
         progress.inc(read as u64);
     }
 
-    if let Some(total) = total {
-        if received != total {
-            return Err(RembgError::Download(format!(
-                "Download of {url} ended early: got {received} of {total} bytes."
-            )));
-        }
+    if let Some(total) = total
+        && received != total
+    {
+        return Err(RembgError::Download(format!(
+            "Download of {url} ended early: got {received} of {total} bytes."
+        )));
     }
 
     progress.finish_and_clear();

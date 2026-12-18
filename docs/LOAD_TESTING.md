@@ -102,7 +102,7 @@ a tiny ONNX model file. The script looks for it in this order:
 
 1. `-ModelPath <path>`
 2. `$env:REMBG_TINY_MODEL`
-3. `tests\fixtures\tiny.onnx`
+3. `tests\fixtures\onnx\tiny_u2net.onnx` (shipped in the repository)
 
 If none exists, the script exits with an error explaining how to provide one.
 

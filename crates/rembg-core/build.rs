@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 fn main() {
     println!("cargo:rerun-if-changed=proto/onnx.proto");
     let protoc = protoc_bin_vendored::protoc_bin_path().expect("vendored protoc");

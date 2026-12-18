@@ -129,13 +129,13 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return true;
     }
     const BLOCKED: &[(Ipv6Addr, u32)] = &[
-        (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 128), // ::/128
-        (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128), // ::1/128
-        (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8), // ff00::/8
-        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // fe80::/10
-        (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10), // fec0::/10
-        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7), // fc00::/7
-        (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64), // 100::/64
+        (Ipv6Addr::UNSPECIFIED, 128),                          // ::/128
+        (Ipv6Addr::LOCALHOST, 128),                            // ::1/128
+        (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),       // ff00::/8
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),      // fe80::/10
+        (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),      // fec0::/10
+        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),       // fc00::/7
+        (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),      // 100::/64
         (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23), // 2001::/23 (Teredo, benchmarking, ORCHID)
         (Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 0), 48), // 2001:2::/48
         (Ipv6Addr::new(0x2001, 0x0010, 0, 0, 0, 0, 0, 0), 28), // 2001:10::/28
@@ -239,13 +239,9 @@ async fn validate_parsed_url(url: Url) -> Result<(Url, Vec<IpAddr>), String> {
         None => return Err(ERR_MISSING_HOST.to_string()),
     };
 
-    let port = url.port_or_known_default().unwrap_or_else(|| {
-        if url.scheme() == "https" {
-            443
-        } else {
-            80
-        }
-    });
+    let port = url
+        .port_or_known_default()
+        .unwrap_or_else(|| if url.scheme() == "https" { 443 } else { 80 });
 
     let ips = resolve_public_ips(&host, port).await?;
     Ok((url, ips))
@@ -295,9 +291,7 @@ fn map_validation_error(message: String) -> FetchError {
 
 async fn validate_for_fetch(raw: &str) -> Result<(Url, Vec<IpAddr>), FetchError> {
     let url = validate_url_syntax(raw).map_err(FetchError::InvalidUrl)?;
-    validate_parsed_url(url)
-        .await
-        .map_err(map_validation_error)
+    validate_parsed_url(url).await.map_err(map_validation_error)
 }
 
 /// Fetch a remote URL, validating every hop and pinning connections to the
@@ -354,17 +348,10 @@ async fn send_pinned(url: &Url, ips: &[IpAddr]) -> Result<reqwest::Response, Str
         .no_proxy();
 
     if let Some(Host::Domain(domain)) = url.host() {
-        let port = url.port_or_known_default().unwrap_or_else(|| {
-            if url.scheme() == "https" {
-                443
-            } else {
-                80
-            }
-        });
-        let addrs: Vec<SocketAddr> = ips
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, port))
-            .collect();
+        let port = url
+            .port_or_known_default()
+            .unwrap_or_else(|| if url.scheme() == "https" { 443 } else { 80 });
+        let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
         builder = builder.resolve_to_addrs(domain, &addrs);
     }
 

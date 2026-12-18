@@ -63,7 +63,7 @@ fn file_size(path: &Path) -> Result<u64, CliError> {
 
 fn display_name(path: &Path) -> String {
     path.file_name()
-        .unwrap_or_else(|| path.as_os_str())
+        .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
 }

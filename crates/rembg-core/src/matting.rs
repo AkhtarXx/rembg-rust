@@ -37,12 +37,7 @@ struct Window {
 }
 
 /// Compute centered window colors for the 3x3 window centered at `(cx, cy)`.
-fn centered_window_colors(
-    image: &[[f64; 3]],
-    width: usize,
-    cx: usize,
-    cy: usize,
-) -> [[f64; 3]; 9] {
+fn centered_window_colors(image: &[[f64; 3]], width: usize, cx: usize, cy: usize) -> [[f64; 3]; 9] {
     let mut mean = [0.0_f64; 3];
     for dy in 0..3 {
         let row = (cy + dy - 1) * width;
@@ -63,11 +58,7 @@ fn centered_window_colors(
         let row = (cy + dy - 1) * width;
         for dx in 0..3 {
             let pixel = image[row + cx + dx - 1];
-            centered[k] = [
-                pixel[0] - mean[0],
-                pixel[1] - mean[1],
-                pixel[2] - mean[2],
-            ];
+            centered[k] = [pixel[0] - mean[0], pixel[1] - mean[1], pixel[2] - mean[2]];
             k += 1;
         }
     }
@@ -360,8 +351,7 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
                 a12 /= 9.0;
                 a22 /= 9.0;
 
-                let det = a00 * (a11 * a22 - a12 * a12)
-                    - a01 * (a01 * a22 - a12 * a02)
+                let det = a00 * (a11 * a22 - a12 * a12) - a01 * (a01 * a22 - a12 * a02)
                     + a02 * (a01 * a12 - a11 * a02);
                 if !det.is_finite() || det <= 0.0 {
                     return Err(RembgError::Matting(
@@ -450,15 +440,7 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
         }
     }
 
-    let solution = solve_unknowns(
-        &unknown_pixels,
-        &inv_diag,
-        &b,
-        &image_f,
-        width,
-        n,
-        &windows,
-    )?;
+    let solution = solve_unknowns(&unknown_pixels, &inv_diag, &b, &image_f, width, n, &windows)?;
 
     for (k, &pixel) in unknown_pixels.iter().enumerate() {
         let value = solution[k];

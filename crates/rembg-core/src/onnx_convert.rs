@@ -119,10 +119,10 @@ fn convert_graph(graph: &mut GraphProto) -> Result<()> {
         }
     }
     for sparse in &graph.sparse_initializer {
-        if let Some(values) = &sparse.values {
-            if !values.name.is_empty() {
-                used_names.insert(values.name.clone());
-            }
+        if let Some(values) = &sparse.values
+            && !values.name.is_empty()
+        {
+            used_names.insert(values.name.clone());
         }
     }
     for node in &graph.node {
@@ -263,10 +263,10 @@ fn convert_node(node: &mut NodeProto) -> Result<()> {
     let is_cast = is_onnx && node.op_type == "Cast";
 
     for attr in &mut node.attribute {
-        if attr.name == "value" {
-            if let Some(tensor) = attr.t.as_mut() {
-                convert_tensor(tensor)?;
-            }
+        if attr.name == "value"
+            && let Some(tensor) = attr.t.as_mut()
+        {
+            convert_tensor(tensor)?;
         }
         if is_constant && attr.name == "value_float" {
             let value = attr.f;
@@ -304,10 +304,10 @@ fn convert_node(node: &mut NodeProto) -> Result<()> {
         for subgraph in &mut attr.graphs {
             convert_graph_internal(subgraph)?;
         }
-        if let Some(sparse) = attr.sparse_tensor.as_mut() {
-            if let Some(values) = sparse.values.as_mut() {
-                convert_tensor(values)?;
-            }
+        if let Some(sparse) = attr.sparse_tensor.as_mut()
+            && let Some(values) = sparse.values.as_mut()
+        {
+            convert_tensor(values)?;
         }
         for sparse in &mut attr.sparse_tensors {
             if let Some(values) = sparse.values.as_mut() {
@@ -328,7 +328,7 @@ fn convert_tensor(tensor: &mut TensorProto) -> Result<()> {
             tensor.name
         )));
     }
-    if !tensor.raw_data.is_empty() && tensor.raw_data.len() % 4 != 0 {
+    if !tensor.raw_data.is_empty() && !tensor.raw_data.len().is_multiple_of(4) {
         return Err(RembgError::InvalidInput(format!(
             "FLOAT tensor '{}' raw_data length {} is not a multiple of 4",
             tensor.name,
@@ -340,7 +340,7 @@ fn convert_tensor(tensor: &mut TensorProto) -> Result<()> {
     if !tensor.raw_data.is_empty() {
         let raw = std::mem::take(&mut tensor.raw_data);
         let mut converted = Vec::with_capacity(raw.len() / 2);
-        for chunk in raw.chunks_exact(4) {
+        for chunk in raw.as_chunks::<4>().0 {
             let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             converted.extend_from_slice(&to_f16(value).to_le_bytes());
         }

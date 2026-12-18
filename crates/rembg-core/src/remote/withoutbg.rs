@@ -146,7 +146,7 @@ impl std::fmt::Debug for WithoutBgSession {
 }
 
 impl Session for WithoutBgSession {
-    fn model_name(&self) -> &str {
+    fn model_name(&self) -> &'static str {
         "withoutbg"
     }
 
@@ -237,10 +237,10 @@ fn encode_upload_png(image: &DynamicImage) -> Result<Vec<u8>> {
 }
 
 fn parse_error_detail(raw: &str) -> String {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
-        if let Some(Value::String(detail)) = map.get("detail") {
-            return detail.clone();
-        }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+        && let Some(Value::String(detail)) = map.get("detail")
+    {
+        return detail.clone();
     }
     raw.to_owned()
 }

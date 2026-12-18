@@ -181,15 +181,9 @@ fn trimap_thresholds_can_make_all_known() {
 fn trimap_edge_cases_one_by_one_and_zero_size() {
     let white = gray(1, 1, &[255]);
     // Cross erosion with border_value=false erodes the single pixel.
-    assert_gray_eq(
-        &trimap_from_mask(&white, 240, 10, 0),
-        &gray(1, 1, &[128]),
-    );
+    assert_gray_eq(&trimap_from_mask(&white, 240, 10, 0), &gray(1, 1, &[128]));
     // Square(1) is a no-op, so the pixel stays definite foreground.
-    assert_gray_eq(
-        &trimap_from_mask(&white, 240, 10, 1),
-        &gray(1, 1, &[255]),
-    );
+    assert_gray_eq(&trimap_from_mask(&white, 240, 10, 1), &gray(1, 1, &[255]));
 
     let black = gray(1, 1, &[0]);
     // Background erosion uses border_value=true and keeps the pixel.
@@ -275,28 +269,17 @@ fn binary_erosion_border_value_matches_scipy() {
     ]);
 
     let zeros = gray(4, 4, &[0; 16]);
-    assert_gray_eq(
-        &binary_erosion(&mask, ErodeStructure::Cross, false),
-        &zeros,
-    );
+    assert_gray_eq(&binary_erosion(&mask, ErodeStructure::Cross, false), &zeros);
 
-    let cross_border_true = gray_from_rows(&[
-        &[255, 0, 0, 0],
-        &[0, 0, 0, 0],
-        &[0, 0, 0, 0],
-        &[0, 0, 0, 0],
-    ]);
+    let cross_border_true =
+        gray_from_rows(&[&[255, 0, 0, 0], &[0, 0, 0, 0], &[0, 0, 0, 0], &[0, 0, 0, 0]]);
     assert_gray_eq(
         &binary_erosion(&mask, ErodeStructure::Cross, true),
         &cross_border_true,
     );
 
-    let square2_border_false = gray_from_rows(&[
-        &[0, 0, 0, 0],
-        &[0, 255, 0, 0],
-        &[0, 0, 0, 0],
-        &[0, 0, 0, 0],
-    ]);
+    let square2_border_false =
+        gray_from_rows(&[&[0, 0, 0, 0], &[0, 255, 0, 0], &[0, 0, 0, 0], &[0, 0, 0, 0]]);
     assert_gray_eq(
         &binary_erosion(&mask, ErodeStructure::Square(2), false),
         &square2_border_false,

@@ -17,9 +17,15 @@ pub fn load_image(data: &[u8]) -> Result<DynamicImage> {
     if data.is_empty() {
         return Err(RembgError::InvalidInput("empty image data".into()));
     }
-    let reader = ImageReader::new(Cursor::new(data))
+    let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| RembgError::InvalidInput(format!("could not read image header: {e}")))?;
+    // Bound decoder allocations and dimensions to resist decompression bombs.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
     if reader.format().is_none() {
         return Err(RembgError::InvalidInput(
             "could not identify image format".into(),
@@ -28,7 +34,9 @@ pub fn load_image(data: &[u8]) -> Result<DynamicImage> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| RembgError::InvalidInput(format!("could not decode image: {e}")))?;
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(image)
@@ -70,9 +78,9 @@ pub fn extract_alpha(image: &DynamicImage) -> GrayImage {
         DynamicImage::ImageLuma8(gray) => {
             GrayImage::from_pixel(gray.width(), gray.height(), Luma([255]))
         }
-        DynamicImage::ImageLumaA8(la) => {
-            GrayImage::from_fn(la.width(), la.height(), |x, y| Luma([la.get_pixel(x, y)[1]]))
-        }
+        DynamicImage::ImageLumaA8(la) => GrayImage::from_fn(la.width(), la.height(), |x, y| {
+            Luma([la.get_pixel(x, y)[1]])
+        }),
         _ => {
             let rgba = image.to_rgba8();
             GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
@@ -109,7 +117,7 @@ pub fn resize_rgb(image: &RgbImage, width: u32, height: u32) -> RgbImage {
     image::imageops::resize(image, width, height, FilterType::Lanczos3)
 }
 
-/// Resize an RGB image with bilinear filtering (ViTMatte input).
+/// Resize an RGB image with bilinear filtering (`ViTMatte` input).
 pub fn resize_rgb_bilinear(image: &RgbImage, width: u32, height: u32) -> RgbImage {
     if image.width() == width && image.height() == height {
         return image.clone();
@@ -137,7 +145,7 @@ pub fn resize_mask_nearest(mask: &GrayImage, width: u32, height: u32) -> GrayIma
 }
 
 /// Convert a float mask in `[0, 1]` to an 8-bit mask using truncation, matching
-/// NumPy's `(pred * 255).astype(np.uint8)`.
+/// `NumPy`'s `(pred * 255).astype(np.uint8)`.
 pub fn f32_mask_to_gray(values: &[f32], width: u32, height: u32) -> GrayImage {
     let mut out = GrayImage::new(width, height);
     for (i, &v) in values.iter().take((width * height) as usize).enumerate() {
@@ -156,7 +164,10 @@ pub fn f32_mask_to_gray(values: &[f32], width: u32, height: u32) -> GrayImage {
 /// on the right, exactly like Pillow's paste without a mask.
 pub fn concat_v_multi(images: Vec<DynamicImage>) -> DynamicImage {
     if images.len() == 1 {
-        return images.into_iter().next().expect("checked len == 1");
+        if let Some(single) = images.into_iter().next() {
+            return single;
+        }
+        return DynamicImage::ImageRgba8(RgbaImage::new(0, 0));
     }
     if images.is_empty() {
         return DynamicImage::ImageRgba8(RgbaImage::new(0, 0));

@@ -44,10 +44,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("providers", &self.providers)
             .field("sam_model", &self.sam_model)
             .field("sam_quant", &self.sam_quant)
-            .field(
-                "api_key",
-                &self.api_key.as_ref().map(|_| "<redacted>"),
-            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("model", &self.model)
             .field("timeout", &self.timeout)
             .field("poll_timeout", &self.poll_timeout)
@@ -65,7 +62,7 @@ pub struct PredictOptions {
     pub cc: Option<String>,
     /// Cloth category used by `u2net_cloth_seg`.
     pub cloth_category: Option<String>,
-    /// ViTMatte checkpoint variant.
+    /// `ViTMatte` checkpoint variant.
     pub vitmatte_model: Option<String>,
 }
 

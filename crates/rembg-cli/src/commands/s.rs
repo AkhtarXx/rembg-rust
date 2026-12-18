@@ -78,7 +78,7 @@ pub struct SArgs {
     pub no_ui: bool,
 
     /// also serve cloud models (e.g. atlascloud, withoutbg); requests without
-    /// their own api_key are billed to this server's API key environment variables
+    /// their own `api_key` are billed to this server's API key environment variables
     #[arg(long = "allow-remote-models")]
     pub allow_remote_models: bool,
 
@@ -141,10 +141,7 @@ fn init_tracing(log_level: &str) {
 /// serve until the process is stopped.
 pub fn run(args: SArgs) -> Result<(), CliFailure> {
     if args.max_sessions < 1 {
-        return Err(CliFailure::new(
-            2,
-            "--max-sessions must be at least 1.",
-        ));
+        return Err(CliFailure::new(2, "--max-sessions must be at least 1."));
     }
 
     init_tracing(&args.log_level);
@@ -170,7 +167,11 @@ pub fn run(args: SArgs) -> Result<(), CliFailure> {
         args.port
     );
     if !args.no_ui {
-        let _ = writeln!(stdout, "To access the UI, go to http://{display_host}:{}", args.port);
+        let _ = writeln!(
+            stdout,
+            "To access the UI, go to http://{display_host}:{}",
+            args.port
+        );
     }
     let _ = stdout.flush();
     drop(stdout);
@@ -319,7 +320,10 @@ mod tests {
         assert!(!defaults.allow_remote_models);
         assert_eq!(defaults.max_sessions, 8);
         assert!(defaults.enable_ui);
-        assert_eq!(defaults.max_image_bytes, ServerConfig::default().max_image_bytes);
+        assert_eq!(
+            defaults.max_image_bytes,
+            ServerConfig::default().max_image_bytes
+        );
         assert_eq!(
             defaults.max_form_overhead_bytes,
             ServerConfig::default().max_form_overhead_bytes

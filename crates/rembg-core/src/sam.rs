@@ -121,7 +121,7 @@ fn validate_sam_model(model_name: &str) -> Result<()> {
     )))
 }
 
-/// Download SAM encoder/decoder files (plus the vit_h sidecar blob).
+/// Download SAM encoder/decoder files (plus the `vit_h` sidecar blob).
 pub fn download_models(options: &SessionOptions) -> Result<(PathBuf, PathBuf)> {
     let model_name = options.sam_model.as_deref().unwrap_or(DEFAULT_SAM_MODEL);
     // Reject names outside the allowlist before touching paths or the network.
@@ -453,19 +453,19 @@ pub fn validate_prompt(
         let object = item
             .as_object()
             .ok_or_else(|| invalid_prompt(format!("mark {index} must be an object")))?;
-        if let Some(kind) = object.get("type") {
-            if !kind.is_string() {
-                return Err(invalid_prompt(format!(
-                    "mark {index} field 'type' must be a string"
-                )));
-            }
+        if let Some(kind) = object.get("type")
+            && !kind.is_string()
+        {
+            return Err(invalid_prompt(format!(
+                "mark {index} field 'type' must be a string"
+            )));
         }
-        if let Some(label) = object.get("label") {
-            if json_integer(label).is_none() {
-                return Err(invalid_prompt(format!(
-                    "mark {index} field 'label' must be an integer"
-                )));
-            }
+        if let Some(label) = object.get("label")
+            && json_integer(label).is_none()
+        {
+            return Err(invalid_prompt(format!(
+                "mark {index} field 'label' must be an integer"
+            )));
         }
         if let Some(data) = object.get("data") {
             let data_items = data.as_array().ok_or_else(|| {
@@ -800,7 +800,7 @@ impl PreparedSamImage {
 }
 
 impl Session for SamSession {
-    fn model_name(&self) -> &str {
+    fn model_name(&self) -> &'static str {
         "sam"
     }
 

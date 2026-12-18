@@ -1,6 +1,6 @@
-//! ViTMatte learned edge refinement.
+//! `ViTMatte` learned edge refinement.
 //!
-//! ViTMatte predicts an alpha matte directly from an RGB image and a trimap.
+//! `ViTMatte` predicts an alpha matte directly from an RGB image and a trimap.
 //! The model runs at a fixed 1024x1024 resolution; the image and trimap are
 //! resized in and the predicted alpha is resized back out.
 
@@ -58,7 +58,7 @@ pub fn variant_spec(variant: &str) -> Option<(&'static str, &'static str)> {
         .map(|entry| (entry.1, entry.2))
 }
 
-/// Validate a ViTMatte variant name, defaulting when `variant` is `None`.
+/// Validate a `ViTMatte` variant name, defaulting when `variant` is `None`.
 pub fn resolve_variant(variant: Option<&str>) -> Result<String> {
     let Some(variant) = variant else {
         return Ok(DEFAULT_VARIANT.to_string());
@@ -127,7 +127,7 @@ pub fn get_session(variant: &str) -> Result<Arc<OrtModel>> {
 }
 
 /// Resize the image and trimap to 1024x1024 and pack them into the NCHW
-/// `pixel_values` tensor expected by ViTMatte.
+/// `pixel_values` tensor expected by `ViTMatte`.
 pub fn build_vitmatte_input(
     image: &DynamicImage,
     trimap: &GrayImage,
@@ -148,7 +148,9 @@ pub fn build_vitmatte_input(
     for channel in 0..3 {
         data.extend(
             rgb.as_raw()
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|pixel| f32::from(pixel[channel]) / 255.0),
         );
     }
@@ -197,7 +199,7 @@ pub fn alpha_from_output(
     ))
 }
 
-/// Refine a mask into an alpha matte for `image` using ViTMatte.
+/// Refine a mask into an alpha matte for `image` using `ViTMatte`.
 pub fn vitmatte_alpha(
     image: &DynamicImage,
     mask: &Mask,

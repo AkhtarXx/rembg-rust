@@ -193,12 +193,11 @@ impl OrtModel {
             .cloned()
             .collect();
 
-        if !unsupported.is_empty() {
-            if let Some(warning) =
+        if !unsupported.is_empty()
+            && let Some(warning) =
                 provider_fallback_warning(&unsupported, &["CPUExecutionProvider".into()])
-            {
-                tracing::warn!(%warning, "requested execution provider is not compiled into this build");
-            }
+        {
+            tracing::warn!(%warning, "requested execution provider is not compiled into this build");
         }
 
         let effective = OrtLoadOptions {
@@ -263,11 +262,7 @@ impl OrtModel {
 
     /// Run the model with a single f32 tensor on the first input and return the
     /// first output tensor as `(shape, data)`.
-    pub fn run(
-        &self,
-        shape: Vec<i64>,
-        data: Vec<f32>,
-    ) -> Result<(Vec<i64>, Vec<f32>)> {
+    pub fn run(&self, shape: Vec<i64>, data: Vec<f32>) -> Result<(Vec<i64>, Vec<f32>)> {
         let input_name = self
             .input_names
             .first()

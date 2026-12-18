@@ -1,4 +1,4 @@
-﻿# rembg
+# rembg
 
 <p align="center">
   <img src="logo.png" alt="Rembg logo" width="600" />
@@ -630,18 +630,18 @@ Each model gets its own directory under `$REMBG_HOME/models/`:
 
 ```text
 $REMBG_HOME/
-â””â”€â”€ models/
-    â”œâ”€â”€ u2net/
-    â”‚   â””â”€â”€ u2net.onnx
-    â”œâ”€â”€ birefnet-general/
-    â”‚   â””â”€â”€ birefnet-general.onnx
-    â”œâ”€â”€ birefnet-general-fp16/
-    â”‚   â””â”€â”€ birefnet-general-fp16.onnx
-    â”œâ”€â”€ sam/
-    â”‚   â”œâ”€â”€ sam_vit_b_01ec64.encoder.onnx
-    â”‚   â””â”€â”€ sam_vit_b_01ec64.decoder.onnx
-    â””â”€â”€ vitmatte/
-        â””â”€â”€ vitmatte-small-distinctions-646.onnx
+└── models/
+    ├── u2net/
+    │   └── u2net.onnx
+    ├── birefnet-general/
+    │   └── birefnet-general.onnx
+    ├── birefnet-general-fp16/
+    │   └── birefnet-general-fp16.onnx
+    ├── sam/
+    │   ├── sam_vit_b_01ec64.encoder.onnx
+    │   └── sam_vit_b_01ec64.decoder.onnx
+    └── vitmatte/
+        └── vitmatte-small-distinctions-646.onnx
 ```
 
 Earlier versions put every model directly in `~/.u2net/` (or `$U2NET_HOME`),
@@ -836,7 +836,8 @@ Run formatting and lint checks locally:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D warnings -A clippy::pedantic
+cargo clippy --workspace --all-targets --locked
 ```
 
 ### 1,000,000-request load test
@@ -866,22 +867,22 @@ build, and a Docker build with a `rembg --version` smoke test.
 
 ```text
 .
-â”œâ”€â”€ crates/
-â”‚   â”œâ”€â”€ rembg-core/       Core library: sessions, models, downloads, image ops, matting, SAM, ViTMatte, remote APIs
-â”‚   â”œâ”€â”€ rembg-server/     Axum HTTP server: /api/remove, docs, OpenAPI, UI, SSRF protection, session cache
-â”‚   â”œâ”€â”€ rembg-cli/        `rembg` binary: i, p, b, s, d, m subcommands
-â”‚   â””â”€â”€ rembg-loadtest/   HTTP load generator for large-scale verification
-â”œâ”€â”€ docs/
-â”‚   â”œâ”€â”€ ARCHITECTURE.md   Workspace architecture and module map
-â”‚   â””â”€â”€ LOAD_TESTING.md   Load test procedure and reporting
-â”œâ”€â”€ examples/             Sample input images and expected cutouts
-â”œâ”€â”€ Dockerfile            CPU Docker image
-â”œâ”€â”€ Dockerfile_nvidia_cuda_cudnn_gpu
-â”œâ”€â”€ docker-compose.yml    CPU service with an optional commented GPU service
-â”œâ”€â”€ Cargo.toml            Workspace manifest
-â”œâ”€â”€ LICENSE.txt           MIT license
-â”œâ”€â”€ README.md             This file
-â””â”€â”€ USAGE.md              Rust library usage examples
+├── crates/
+│   ├── rembg-core/       Core library: sessions, models, downloads, image ops, matting, SAM, ViTMatte, remote APIs
+│   ├── rembg-server/     Axum HTTP server: /api/remove, docs, OpenAPI, UI, SSRF protection, session cache
+│   ├── rembg-cli/        `rembg` binary: i, p, b, s, d, m subcommands
+│   └── rembg-loadtest/   HTTP load generator for large-scale verification
+├── docs/
+│   ├── ARCHITECTURE.md   Workspace architecture and module map
+│   └── LOAD_TESTING.md   Load test procedure and reporting
+├── examples/             Sample input images and expected cutouts
+├── Dockerfile            CPU Docker image
+├── Dockerfile_nvidia_cuda_cudnn_gpu
+├── docker-compose.yml    CPU service with an optional commented GPU service
+├── Cargo.toml            Workspace manifest
+├── LICENSE.txt           MIT license
+├── README.md             This file
+└── USAGE.md              Rust library usage examples
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate and module map.

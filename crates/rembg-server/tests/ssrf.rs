@@ -75,16 +75,10 @@ fn sixtofour_is_refused_even_when_it_wraps_a_public_v4() {
 
 #[test]
 fn unwrap_extracts_embedded_v4() {
-    assert_eq!(
-        unwrap_ipv6(ip("2002:c0a8:0101::")),
-        ip("192.168.1.1")
-    );
+    assert_eq!(unwrap_ipv6(ip("2002:c0a8:0101::")), ip("192.168.1.1"));
     assert_eq!(unwrap_ipv6(ip("::ffff:127.0.0.1")), ip("127.0.0.1"));
     assert_eq!(unwrap_ipv6(ip("64:ff9b::c0a8:101")), ip("192.168.1.1"));
-    assert_eq!(
-        unwrap_ipv6(ip("64:ff9b::a9fe:a9fe")),
-        ip("169.254.169.254")
-    );
+    assert_eq!(unwrap_ipv6(ip("64:ff9b::a9fe:a9fe")), ip("169.254.169.254"));
     // Teredo client is the inverted last 32 bits, matching Python's
     // `IPv6Address.teredo[1]`:
     // ipaddress.ip_address('2001:0000:4136:e378:8000:63bf:3fff:fdd2').teredo
@@ -132,14 +126,14 @@ fn additional_non_global_ipv4_ranges_are_blocked() {
 #[test]
 fn reserved_and_ipv4_compatible_ipv6_ranges_are_blocked() {
     for addr in [
-        "::7f00:1",       // IPv4-compatible 127.0.0.1
-        "::a00:1",        // IPv4-compatible 10.0.0.1
-        "64:ff9b:1::1",   // RFC 8215 local-use NAT64
-        "5f00::1",        // unallocated
-        "200::1",         // unallocated
-        "400::1",         // unallocated
-        "1000::1",        // unallocated
-        "fe00::1",        // not global unicast
+        "::7f00:1",     // IPv4-compatible 127.0.0.1
+        "::a00:1",      // IPv4-compatible 10.0.0.1
+        "64:ff9b:1::1", // RFC 8215 local-use NAT64
+        "5f00::1",      // unallocated
+        "200::1",       // unallocated
+        "400::1",       // unallocated
+        "1000::1",      // unallocated
+        "fe00::1",      // not global unicast
     ] {
         let ip: IpAddr = addr.parse().expect("valid ip");
         assert!(is_blocked_ip(ip), "{addr} must be blocked");
@@ -276,7 +270,9 @@ async fn resolve_public_ips_accepts_public_literals_without_dns() {
         vec![ip("8.8.8.8")]
     );
     assert_eq!(
-        resolve_public_ips("2001:4860:4860::8888", 443).await.unwrap(),
+        resolve_public_ips("2001:4860:4860::8888", 443)
+            .await
+            .unwrap(),
         vec![ip("2001:4860:4860::8888")]
     );
 }
@@ -295,7 +291,11 @@ async fn validate_url_rejects_bad_schemes_and_internal_hosts() {
         "http://[64:ff9b::c0a8:101]/x",
         "http://[::ffff:127.0.0.1]/x",
     ] {
-        assert_eq!(validate_url(raw).await.unwrap_err(), BLOCKED_MESSAGE, "for {raw}");
+        assert_eq!(
+            validate_url(raw).await.unwrap_err(),
+            BLOCKED_MESSAGE,
+            "for {raw}"
+        );
     }
 }
 
@@ -318,7 +318,10 @@ async fn fetch_url_rejects_invalid_schemes_and_malformed_urls() {
         "data:image/png;base64,AAAA",
     ] {
         let err = fetch_url(raw, 1024).await.unwrap_err();
-        assert!(matches!(err, FetchError::InvalidUrl(_)), "for {raw}: {err:?}");
+        assert!(
+            matches!(err, FetchError::InvalidUrl(_)),
+            "for {raw}: {err:?}"
+        );
         assert_eq!(err.to_string(), "Only http and https URLs are allowed.");
     }
 

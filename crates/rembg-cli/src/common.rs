@@ -152,7 +152,7 @@ pub struct ProcessingArgs {
     )]
     pub decontaminate: bool,
 
-    /// Refine edges with ViTMatte (click alias: -vm)
+    /// Refine edges with `ViTMatte` (click alias: -vm)
     #[arg(
         long = "vitmatte",
         help = "refine the edges with ViTMatte, recovering more fine detail than -a (-vm)"
@@ -507,15 +507,15 @@ pub fn write_png_stdout(png: &[u8]) -> Result<(), CliError> {
 
 /// Create the parent directory of `path` recursively when it is non-empty.
 pub fn create_parent_dir(path: &Path) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                CliError::runtime(format!(
-                    "failed to create output directory '{}': {error}",
-                    parent.display()
-                ))
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError::runtime(format!(
+                "failed to create output directory '{}': {error}",
+                parent.display()
+            ))
+        })?;
     }
     Ok(())
 }

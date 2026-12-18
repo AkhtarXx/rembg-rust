@@ -167,9 +167,7 @@ fn empty_images_return_empty_results() {
 
 #[test]
 fn all_unknown_trimap_is_rejected_like_pymatting() {
-    let image = RgbImage::from_fn(16, 16, |x, y| {
-        Rgb([(x * 16) as u8, (y * 16) as u8, 128])
-    });
+    let image = RgbImage::from_fn(16, 16, |x, y| Rgb([(x * 16) as u8, (y * 16) as u8, 128]));
     let trimap = GrayImage::from_pixel(16, 16, Luma([128]));
     assert!(matches!(
         estimate_alpha_cf(&image, &trimap),
@@ -179,9 +177,7 @@ fn all_unknown_trimap_is_rejected_like_pymatting() {
 
 #[test]
 fn foreground_ml_handles_alpha_length_mismatch() {
-    let image = RgbImage::from_fn(4, 3, |x, y| {
-        Rgb([(x * 20) as u8, (y * 20) as u8, 40])
-    });
+    let image = RgbImage::from_fn(4, 3, |x, y| Rgb([(x * 20) as u8, (y * 20) as u8, 40]));
     let foreground = estimate_foreground_ml(&image, &[0.5, 0.5]);
     assert_eq!(foreground.len(), 12);
     assert!(foreground.iter().all(|&pixel| pixel == [0.0; 3]));
@@ -350,7 +346,10 @@ fn foreground_ml_removes_background_color_fringing() {
         }
     }
 
-    assert!(soft_count > 100, "expected many soft pixels, got {soft_count}");
+    assert!(
+        soft_count > 100,
+        "expected many soft pixels, got {soft_count}"
+    );
     let naive_error = naive_sum / soft_count as f64;
     let decontaminated_error = decontaminated_sum / soft_count as f64;
     assert!(

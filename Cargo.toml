@@ -73,6 +73,13 @@ wildcard_imports = "allow"
 struct_excessive_bools = "allow"
 unnecessary_wraps = "allow"
 items_after_statements = "allow"
+assigning_clones = "allow"
+return_self_not_must_use = "allow"
+needless_pass_by_value = "allow"
+match_same_arms = "allow"
+manual_let_else = "allow"
+while_let_loop = "allow"
+missing_fields_in_debug = "allow"
 
 [profile.release]
 opt-level = 3

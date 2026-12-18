@@ -1,15 +1,13 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use image::{
-    DynamicImage, GrayImage, ImageBuffer, Luma, Rgb, RgbImage, Rgba, RgbaImage,
-};
+use image::{DynamicImage, GrayImage, ImageBuffer, Luma, Rgb, RgbImage, Rgba, RgbaImage};
+use rembg_core::RembgError;
 use rembg_core::cutout::{naive_cutout, putalpha_cutout};
 use rembg_core::extras::{parse_bgcolor, parse_extras};
 use rembg_core::image_ops::{encode_png, load_image};
 use rembg_core::remove::{remove_bytes, remove_image, remove_to_png};
 use rembg_core::session::{Mask, PredictOptions, RemoveOptions, Session};
-use rembg_core::RembgError;
 use serde_json::json;
 
 const SAMPLES: [u16; 6] = [0, 255, 256, 32768, 40000, 65535];
@@ -107,7 +105,11 @@ impl Session for HalfMaskSession {
         let (width, height) = (image.width(), image.height());
         let split = width / 2;
         let mask = GrayImage::from_fn(width, height, |x, _| {
-            let inside = if self.keep_left { x < split } else { x >= split };
+            let inside = if self.keep_left {
+                x < split
+            } else {
+                x >= split
+            };
             Luma([if inside { 255 } else { 0 }])
         });
         Ok(vec![mask])
@@ -150,19 +152,11 @@ fn gray16_samples() -> DynamicImage {
 }
 
 fn rgba_pixels(image: &DynamicImage) -> Vec<[u8; 4]> {
-    image
-        .to_rgba8()
-        .pixels()
-        .map(|pixel| pixel.0)
-        .collect()
+    image.to_rgba8().pixels().map(|pixel| pixel.0).collect()
 }
 
 fn gray_pixels(image: &DynamicImage) -> Vec<u8> {
-    image
-        .to_luma8()
-        .pixels()
-        .map(|pixel| pixel[0])
-        .collect()
+    image.to_luma8().pixels().map(|pixel| pixel[0]).collect()
 }
 
 fn expect_extras_error(raw: Option<&str>) -> String {
@@ -282,18 +276,30 @@ fn parse_extras_rejects_unsupported_keys() {
 #[test]
 fn parse_extras_rejects_wrong_value_types() {
     let cases = [
-        (r#"{"model_path": 1}"#, "extras.model_path must be a string."),
+        (
+            r#"{"model_path": 1}"#,
+            "extras.model_path must be a string.",
+        ),
         (r#"{"model": 1}"#, "extras.model must be a string."),
         (r#"{"api_key": 5}"#, "extras.api_key must be a string."),
-        (r#"{"sam_model": null}"#, "extras.sam_model must be a string."),
+        (
+            r#"{"sam_model": null}"#,
+            "extras.sam_model must be a string.",
+        ),
         (r#"{"timeout": "5"}"#, "extras.timeout must be a number."),
         (
             r#"{"poll_timeout": true}"#,
             "extras.poll_timeout must be a number.",
         ),
-        (r#"{"sam_quant": "yes"}"#, "extras.sam_quant must be a boolean."),
+        (
+            r#"{"sam_quant": "yes"}"#,
+            "extras.sam_quant must be a boolean.",
+        ),
         (r#"{"putalpha": 1}"#, "extras.putalpha must be a boolean."),
-        (r#"{"sam_prompt": {}}"#, "extras.sam_prompt must be an array."),
+        (
+            r#"{"sam_prompt": {}}"#,
+            "extras.sam_prompt must be an array.",
+        ),
         (r#"{"cc": []}"#, "extras.cc must be a string."),
         (
             r#"{"cloth_category": 3}"#,
@@ -400,8 +406,8 @@ fn sixteen_bit_png_remove_bytes_preserves_tones() {
 #[test]
 fn no_mask_returns_original_sixteen_bit_image() {
     let input = gray16_samples();
-    let out = remove_image(&input, &NoMaskSession, &RemoveOptions::default())
-        .expect("remove_image");
+    let out =
+        remove_image(&input, &NoMaskSession, &RemoveOptions::default()).expect("remove_image");
     match out {
         DynamicImage::ImageLuma16(buffer) => {
             let values: Vec<u16> = buffer.pixels().map(|pixel| pixel[0]).collect();
@@ -429,15 +435,14 @@ fn no_mask_remove_bytes_round_trips_sixteen_bit_png() {
 
 #[test]
 fn putalpha_handles_sixteen_bit_grayscale_png() {
-    let buffer: ImageBuffer<Luma<u16>, Vec<u16>> =
-        ImageBuffer::from_pixel(8, 4, Luma([40_000]));
+    let buffer: ImageBuffer<Luma<u16>, Vec<u16>> = ImageBuffer::from_pixel(8, 4, Luma([40_000]));
     let input = DynamicImage::ImageLuma16(buffer);
     let png = encode_png(&input).expect("encode png");
 
     let mut options = RemoveOptions::default();
     options.putalpha = true;
-    let out_bytes = remove_bytes(&png, &HalfMaskSession { keep_left: true }, &options)
-        .expect("remove_bytes");
+    let out_bytes =
+        remove_bytes(&png, &HalfMaskSession { keep_left: true }, &options).expect("remove_bytes");
     let decoded = load_image(&out_bytes).expect("decode output png");
     let rgba = decoded.to_rgba8();
 
@@ -457,8 +462,8 @@ fn putalpha_handles_luma8_input() {
     let mut options = RemoveOptions::default();
     options.putalpha = true;
 
-    let out = remove_image(&image, &HalfMaskSession { keep_left: true }, &options)
-        .expect("remove_image");
+    let out =
+        remove_image(&image, &HalfMaskSession { keep_left: true }, &options).expect("remove_image");
     let rgba = match out {
         DynamicImage::ImageRgba8(buffer) => buffer,
         _ => panic!("expected RGBA output"),
@@ -482,13 +487,13 @@ fn putalpha_cutout_does_not_modify_input() {
     let cutout = putalpha_cutout(&image, &mask);
 
     assert!(matches!(image, DynamicImage::ImageRgb8(_)));
-    assert!(image
-        .to_rgb8()
-        .pixels()
-        .all(|pixel| pixel.0 == [200, 100, 50]));
-    assert!(cutout
-        .pixels()
-        .all(|pixel| pixel.0 == [200, 100, 50, 128]));
+    assert!(
+        image
+            .to_rgb8()
+            .pixels()
+            .all(|pixel| pixel.0 == [200, 100, 50])
+    );
+    assert!(cutout.pixels().all(|pixel| pixel.0 == [200, 100, 50, 128]));
 }
 
 #[test]
@@ -572,8 +577,7 @@ fn three_masks_are_stacked_vertically() {
 
 #[test]
 fn bgcolor_composites_translucent_foreground_over_translucent_background() {
-    let image =
-        DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 64])));
+    let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 64])));
     let session = FixedMaskSession {
         mask: GrayImage::from_pixel(1, 1, Luma([255])),
     };
@@ -628,8 +632,7 @@ fn only_mask_returns_luma8_mask_and_ignores_bgcolor() {
 
 #[test]
 fn no_masks_with_bgcolor_composites_original_over_background() {
-    let image =
-        DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 64])));
+    let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 64])));
     let mut options = RemoveOptions::default();
     options.bgcolor = Some([255, 255, 255, 128]);
 
@@ -686,10 +689,8 @@ fn remove_to_png_matches_remove_image() {
         mask: GrayImage::from_pixel(2, 2, Luma([128])),
     };
 
-    let expected = remove_image(&image, &session, &RemoveOptions::default())
-        .expect("remove_image");
-    let bytes = remove_to_png(&image, &session, &RemoveOptions::default())
-        .expect("remove_to_png");
+    let expected = remove_image(&image, &session, &RemoveOptions::default()).expect("remove_image");
+    let bytes = remove_to_png(&image, &session, &RemoveOptions::default()).expect("remove_to_png");
     let decoded = load_image(&bytes).expect("decode output png");
 
     assert_eq!(decoded.to_rgba8(), expected.to_rgba8());

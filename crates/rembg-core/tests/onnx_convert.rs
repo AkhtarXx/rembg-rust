@@ -212,12 +212,7 @@ fn invalid_protobuf_missing_graph_and_malformed_raw_data_are_rejected() {
     assert!(err.to_string().contains("graph"));
 
     let (mut model, _) = tiny_conv_model();
-    model
-        .graph
-        .as_mut()
-        .expect("graph")
-        .initializer[0]
-        .raw_data = vec![0; 5];
+    model.graph.as_mut().expect("graph").initializer[0].raw_data = vec![0; 5];
     let err = convert_float_to_float16(&model.encode_to_vec()).expect_err("malformed raw_data");
     assert!(matches!(err, RembgError::InvalidInput(_)));
 }
@@ -246,8 +241,8 @@ fn converts_float_data_initializers_to_raw_f16() {
         ..Default::default()
     };
 
-    let output = convert_float_to_float16(&make_model(graph).encode_to_vec())
-        .expect("conversion succeeds");
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
     let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
     let weight = &converted.graph.expect("graph").initializer[0];
     assert_eq!(weight.data_type, FLOAT16);
@@ -315,8 +310,8 @@ fn converts_constant_tensors_cast_attributes_and_value_info() {
         ..Default::default()
     };
 
-    let output = convert_float_to_float16(&make_model(graph).encode_to_vec())
-        .expect("conversion succeeds");
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
     let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
     let graph = converted.graph.expect("graph");
 
@@ -403,8 +398,8 @@ fn converts_constant_scalar_attributes() {
         ..Default::default()
     };
 
-    let output = convert_float_to_float16(&make_model(graph).encode_to_vec())
-        .expect("conversion succeeds");
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
     let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
     let graph = converted.graph.expect("graph");
 
@@ -496,24 +491,18 @@ fn multiple_inputs_outputs_and_unique_names() {
         ..Default::default()
     };
 
-    let output = convert_float_to_float16(&make_model(graph).encode_to_vec())
-        .expect("conversion succeeds");
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
     let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
     let graph = converted.graph.expect("graph");
 
     assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
     assert_eq!(elem_type(&graph.input[1]), Some(FLOAT));
-    assert_eq!(
-        elem_type(&graph.input[2]),
-        Some(DataType::Int64 as i32)
-    );
+    assert_eq!(elem_type(&graph.input[2]), Some(DataType::Int64 as i32));
     for output in &graph.output {
         assert_eq!(elem_type(output), Some(FLOAT));
     }
-    assert_eq!(
-        graph.initializer[0].data_type,
-        DataType::Int64 as i32
-    );
+    assert_eq!(graph.initializer[0].data_type, DataType::Int64 as i32);
 
     // Two input casts, three original nodes, three output casts.
     assert_eq!(graph.node.len(), 8);
@@ -541,11 +530,7 @@ fn multiple_inputs_outputs_and_unique_names() {
     assert_eq!(relu.input, vec!["y1__fp16"]);
     assert_eq!(relu.output, vec!["y3__fp16"]);
 
-    let expected_casts = [
-        ("y1__fp16", "y1"),
-        ("y2__fp16", "y2"),
-        ("y3__fp16", "y3"),
-    ];
+    let expected_casts = [("y1__fp16", "y1"), ("y2__fp16", "y2"), ("y3__fp16", "y3")];
     for (offset, (input, output)) in expected_casts.iter().enumerate() {
         let cast = &graph.node[5 + offset];
         assert_eq!(cast.op_type, "Cast");

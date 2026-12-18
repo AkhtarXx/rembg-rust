@@ -77,11 +77,7 @@ pub struct PArgs {
     pub alpha_matting_background_threshold: i32,
 
     /// erode size
-    #[arg(
-        long = "alpha-matting-erode-size",
-        alias = "ae",
-        default_value_t = 10
-    )]
+    #[arg(long = "alpha-matting-erode-size", alias = "ae", default_value_t = 10)]
     pub alpha_matting_erode_size: i32,
 
     /// output only the mask
@@ -96,7 +92,7 @@ pub struct PArgs {
     #[arg(long = "decontaminate", alias = "dc")]
     pub decontaminate: bool,
 
-    /// refine the edges with ViTMatte, recovering more fine detail than -a
+    /// refine the edges with `ViTMatte`, recovering more fine detail than -a
     #[arg(long = "vitmatte", alias = "vm")]
     pub vitmatte: bool,
 
@@ -184,7 +180,10 @@ fn run_with_io(
     let session = rembg_core::new_session(&args.model, &options.session).map_err(|error| {
         CliFailure::new(
             1,
-            format!("failed to create session for model '{}': {error}", args.model),
+            format!(
+                "failed to create session for model '{}': {error}",
+                args.model
+            ),
         )
     })?;
 
@@ -344,7 +343,8 @@ fn parse_bgcolor_args(values: &[i32]) -> Result<[u8; 4], CliFailure> {
 /// return false, while decoding-limit errors (decompression bombs) count as
 /// images so that `remove` reports them instead of silently skipping them.
 pub fn is_image(path: &Path) -> bool {
-    let Ok(mut reader) = image::ImageReader::open(path).and_then(image::ImageReader::with_guessed_format)
+    let Ok(mut reader) =
+        image::ImageReader::open(path).and_then(image::ImageReader::with_guessed_format)
     else {
         return false;
     };
@@ -495,9 +495,7 @@ fn remove_input_bytes(
             }
             let mut reader = image::ImageReader::new(std::io::Cursor::new(data));
             reader.set_format(image::ImageFormat::Tga);
-            let image = reader
-                .decode()
-                .map_err(rembg_core::RembgError::Image)?;
+            let image = reader.decode().map_err(rembg_core::RembgError::Image)?;
             rembg_core::remove_to_png(&image, session, options)
         }
     }
@@ -533,12 +531,12 @@ fn process_file(
     };
     let each_output = output_dir.join(file_name).with_extension("png");
 
-    if let Some(parent) = each_output.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            let _ = writeln!(out, "{error}");
-            let _ = out.flush();
-            return;
-        }
+    if let Some(parent) = each_output.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        let _ = writeln!(out, "{error}");
+        let _ = out.flush();
+        return;
     }
 
     if !each_output.exists() {
@@ -573,10 +571,8 @@ fn process_file(
             );
         }
 
-        if delete_input {
-            if let Err(error) = std::fs::remove_file(input) {
-                let _ = writeln!(out, "{error}");
-            }
+        if delete_input && let Err(error) = std::fs::remove_file(input) {
+            let _ = writeln!(out, "{error}");
         }
         let _ = out.flush();
     } else if delete_input {
@@ -603,9 +599,9 @@ fn classify_event(kind: notify::EventKind) -> EventAction {
 
     match kind {
         EventKind::Create(_) => EventAction::ProcessAll,
-        EventKind::Modify(ModifyKind::Data(_))
-        | EventKind::Modify(ModifyKind::Any)
-        | EventKind::Modify(ModifyKind::Other) => EventAction::ProcessAll,
+        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other) => {
+            EventAction::ProcessAll
+        }
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => EventAction::ProcessAll,
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => EventAction::ProcessLast,
         EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
@@ -638,13 +634,18 @@ fn is_direct_child(path: &Path, input_dir: &Path) -> bool {
 }
 
 fn remove_stop_file(path: &Path) {
-    for _ in 0..20 {
-        match std::fs::remove_file(path) {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+    for attempt in 0..10 {
+        let _ = std::fs::remove_file(path);
+        if !path.exists() && attempt >= 2 {
+            return;
+        }
+        // Give a concurrent writer a moment to settle, then remove again.
+        std::thread::sleep(Duration::from_millis(10));
+        if !path.exists() && attempt >= 2 {
+            return;
         }
     }
+    let _ = std::fs::remove_file(path);
 }
 
 fn watch_directory(
@@ -661,9 +662,7 @@ fn watch_directory(
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let _ = tx.send(result);
     })
-    .map_err(|error| {
-        CliFailure::new(1, format!("failed to create file watcher: {error}"))
-    })?;
+    .map_err(|error| CliFailure::new(1, format!("failed to create file watcher: {error}")))?;
 
     watcher
         .watch(input_dir, notify::RecursiveMode::NonRecursive)
@@ -705,17 +704,10 @@ fn watch_directory(
                 remove_stop_file(&path);
                 let _ = out.flush();
                 drop(watcher);
+                remove_stop_file(&path);
                 return Ok(());
             }
-            process_file(
-                &path,
-                output_dir,
-                session,
-                options,
-                true,
-                delete_input,
-                out,
-            );
+            process_file(&path, output_dir, session, options, true, delete_input, out);
         }
     }
 
@@ -1001,7 +993,10 @@ mod tests {
             .to_string(),
         );
         let options = parse_extras_and_build_options(&args).expect("options");
-        assert_eq!(options.session.model_path, Some(PathBuf::from("/tmp/model.onnx")));
+        assert_eq!(
+            options.session.model_path,
+            Some(PathBuf::from("/tmp/model.onnx"))
+        );
         assert_eq!(options.session.sam_model.as_deref(), Some("vit_b"));
         assert!(options.session.sam_quant);
         assert_eq!(options.session.api_key.as_deref(), Some("key"));
@@ -1021,9 +1016,15 @@ mod tests {
         assert_eq!(options.remove.bgcolor, Some([1, 2, 3, 4]));
         assert!(options.remove.putalpha);
         assert_eq!(options.remove.vitmatte_model.as_deref(), Some("small"));
-        assert_eq!(options.remove.predict.vitmatte_model.as_deref(), Some("small"));
+        assert_eq!(
+            options.remove.predict.vitmatte_model.as_deref(),
+            Some("small")
+        );
         assert_eq!(options.remove.predict.cc.as_deref(), Some("upper"));
-        assert_eq!(options.remove.predict.cloth_category.as_deref(), Some("lower"));
+        assert_eq!(
+            options.remove.predict.cloth_category.as_deref(),
+            Some("lower")
+        );
         assert_eq!(
             options.remove.predict.sam_prompt,
             Some(serde_json::json!([{"type": "point", "data": [1, 2]}]))
@@ -1038,7 +1039,9 @@ mod tests {
             let failure = parse_extras_and_build_options(&args).unwrap_err();
             assert_eq!(failure.code, 2);
             assert!(
-                failure.message.contains("extras must be a valid JSON string"),
+                failure
+                    .message
+                    .contains("extras must be a valid JSON string"),
                 "{extras}: {}",
                 failure.message
             );
@@ -1053,7 +1056,11 @@ mod tests {
         args.extras = Some(r#"{"putalpha":"yes"}"#.to_string());
         let failure = parse_extras_and_build_options(&args).unwrap_err();
         assert_eq!(failure.code, 2);
-        assert!(failure.message.contains("extras.putalpha must be a boolean"));
+        assert!(
+            failure
+                .message
+                .contains("extras.putalpha must be a boolean")
+        );
 
         args.extras = None;
         args.model = "definitely-not-a-model".to_string();
@@ -1149,7 +1156,14 @@ mod tests {
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         let failure = confirm_usage_cost(
-            "withoutbg", &inputs, &output, false, false, false, &mut stdin, &mut err,
+            "withoutbg",
+            &inputs,
+            &output,
+            false,
+            false,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .unwrap_err();
         assert_eq!(failure.code, 1);
@@ -1157,15 +1171,22 @@ mod tests {
         assert!(err_text.contains(
             "Warning: 'withoutbg' bills per image. This run will send 1 image to a remote service."
         ));
-        assert!(err_text.contains(
-            "Refusing to run unattended. Pass --accept-usage-cost to proceed."
-        ));
+        assert!(
+            err_text.contains("Refusing to run unattended. Pass --accept-usage-cost to proceed.")
+        );
 
         // Accepted: warn but proceed.
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         confirm_usage_cost(
-            "withoutbg", &inputs, &output, false, true, false, &mut stdin, &mut err,
+            "withoutbg",
+            &inputs,
+            &output,
+            false,
+            true,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .expect("accepted");
         assert!(String::from_utf8_lossy(&err).contains("1 image to a remote service"));
@@ -1175,7 +1196,14 @@ mod tests {
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         let failure = confirm_usage_cost(
-            "atlascloud", &inputs, &output, false, false, false, &mut stdin, &mut err,
+            "atlascloud",
+            &inputs,
+            &output,
+            false,
+            false,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .unwrap_err();
         assert_eq!(failure.code, 1);
@@ -1189,16 +1217,34 @@ mod tests {
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         confirm_usage_cost(
-            "withoutbg", &inputs, &output, false, false, false, &mut stdin, &mut err,
+            "withoutbg",
+            &inputs,
+            &output,
+            false,
+            false,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .expect("nothing billable");
-        assert!(err.is_empty(), "unexpected warning: {}", String::from_utf8_lossy(&err));
+        assert!(
+            err.is_empty(),
+            "unexpected warning: {}",
+            String::from_utf8_lossy(&err)
+        );
 
         // Watch mode warning and refusal.
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         let failure = confirm_usage_cost(
-            "withoutbg", &[], &output, true, false, false, &mut stdin, &mut err,
+            "withoutbg",
+            &[],
+            &output,
+            true,
+            false,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .unwrap_err();
         assert_eq!(failure.code, 1);
@@ -1206,14 +1252,21 @@ mod tests {
         assert!(err_text.contains(
             "Warning: 'withoutbg' bills per image and --watch has no fixed end. Every file added to the folder will be sent and charged."
         ));
-        assert!(err_text.contains(
-            "Refusing to run unattended. Pass --accept-usage-cost to proceed."
-        ));
+        assert!(
+            err_text.contains("Refusing to run unattended. Pass --accept-usage-cost to proceed.")
+        );
 
         let mut err = Vec::new();
         let mut stdin = Cursor::new(Vec::new());
         confirm_usage_cost(
-            "withoutbg", &[], &output, true, true, false, &mut stdin, &mut err,
+            "withoutbg",
+            &[],
+            &output,
+            true,
+            true,
+            false,
+            &mut stdin,
+            &mut err,
         )
         .expect("watch accepted");
         assert!(String::from_utf8_lossy(&err).contains("--watch has no fixed end"));
@@ -1223,7 +1276,14 @@ mod tests {
             let mut err = Vec::new();
             let mut stdin = Cursor::new(answer.as_bytes().to_vec());
             confirm_usage_cost(
-                "withoutbg", &inputs, &output, true, false, true, &mut stdin, &mut err,
+                "withoutbg",
+                &inputs,
+                &output,
+                true,
+                false,
+                true,
+                &mut stdin,
+                &mut err,
             )
             .unwrap_or_else(|failure| panic!("{answer:?} should proceed: {failure}"));
             assert!(String::from_utf8_lossy(&err).contains("Continue? [y/N] "));
@@ -1232,7 +1292,14 @@ mod tests {
             let mut err = Vec::new();
             let mut stdin = Cursor::new(answer.as_bytes().to_vec());
             let failure = confirm_usage_cost(
-                "withoutbg", &inputs, &output, true, false, true, &mut stdin, &mut err,
+                "withoutbg",
+                &inputs,
+                &output,
+                true,
+                false,
+                true,
+                &mut stdin,
+                &mut err,
             )
             .unwrap_err();
             assert_eq!(failure.code, 1);
@@ -1257,9 +1324,9 @@ mod tests {
         assert!(err_text.contains(
             "Warning: 'atlascloud' bills per image. This run will send 1 image to a remote service."
         ));
-        assert!(err_text.contains(
-            "Refusing to run unattended. Pass --accept-usage-cost to proceed."
-        ));
+        assert!(
+            err_text.contains("Refusing to run unattended. Pass --accept-usage-cost to proceed.")
+        );
         assert!(out.is_empty());
         assert!(!output.exists());
         assert!(input.join("photo.png").exists());
@@ -1283,7 +1350,9 @@ mod tests {
             let failure = result.unwrap_err();
             assert_eq!(failure.code, 2, "{extras}: {failure}");
             assert!(
-                failure.message.contains("extras must be a valid JSON string"),
+                failure
+                    .message
+                    .contains("extras must be a valid JSON string"),
                 "{extras}: {}",
                 failure.message
             );
@@ -1349,7 +1418,12 @@ mod tests {
             assert_eq!((decoded.width(), decoded.height()), (8, 8));
             assert_eq!(decoded.color(), image::ColorType::Rgba8);
             assert!(out.is_empty(), "no processed message without --watch");
-            assert!(home.join("models").join("custom").join("tiny.onnx").is_file());
+            assert!(
+                home.join("models")
+                    .join("custom")
+                    .join("tiny.onnx")
+                    .is_file()
+            );
         });
     }
 
@@ -1372,7 +1446,13 @@ mod tests {
 
             let mut names: Vec<String> = std::fs::read_dir(&output)
                 .expect("output dir")
-                .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+                .map(|entry| {
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect();
             names.sort();
             assert_eq!(names, vec!["photo.png", "photo2.png"]);
@@ -1453,7 +1533,10 @@ mod tests {
                 let out_text = String::from_utf8_lossy(&out);
                 if delete_input {
                     assert!(out_text.contains("skipped:"), "{out_text}");
-                    assert!(out_text.contains("already exists, input kept"), "{out_text}");
+                    assert!(
+                        out_text.contains("already exists, input kept"),
+                        "{out_text}"
+                    );
                 } else {
                     assert!(out_text.is_empty(), "expected quiet skip, got: {out_text}");
                 }
@@ -1494,7 +1577,10 @@ mod tests {
             assert!(!out_text.is_empty(), "error should be printed");
             assert!(input.join("corrupt.png").exists(), "failed input kept");
             assert!(!output.join("corrupt.png").exists());
-            assert!(output.join("ok.png").is_file(), "other files still processed");
+            assert!(
+                output.join("ok.png").is_file(),
+                "other files still processed"
+            );
             assert!(!input.join("ok.png").exists());
         });
     }
@@ -1613,8 +1699,10 @@ mod tests {
             let _ = tx.send((result, out, err));
         });
 
-        // Keep creating stop.txt until the watcher has started and consumes it.
+        // Keep touching stop.txt until the watcher has started and consumes
+        // it. Once the file disappears we stop writing and wait for the result.
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut wrote_stop = false;
         let (result, _out, err) = loop {
             match rx.try_recv() {
                 Ok(received) => break received,
@@ -1626,7 +1714,14 @@ mod tests {
             if Instant::now() >= deadline {
                 panic!("watcher did not stop after stop.txt");
             }
-            let _ = std::fs::write(input.join("stop.txt"), "stop");
+            let stop = input.join("stop.txt");
+            if wrote_stop && !stop.exists() {
+                break rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("watcher did not finish after consuming stop.txt");
+            }
+            let _ = std::fs::write(&stop, "stop");
+            wrote_stop = true;
             std::thread::sleep(Duration::from_millis(50));
         };
         handle.join().expect("join watch thread");
@@ -1646,13 +1741,41 @@ mod tests {
         use notify::EventKind;
         use notify::event::{AccessKind, DataChange, ModifyKind, RenameMode};
 
-        assert_eq!(classify_event(EventKind::Access(AccessKind::Open(notify::event::AccessMode::Read))), EventAction::Ignore);
-        assert_eq!(classify_event(EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any))), EventAction::Ignore);
-        assert_eq!(classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::From))), EventAction::Ignore);
-        assert_eq!(classify_event(EventKind::Create(notify::event::CreateKind::File)), EventAction::ProcessAll);
-        assert_eq!(classify_event(EventKind::Modify(ModifyKind::Data(DataChange::Content))), EventAction::ProcessAll);
-        assert_eq!(classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::To))), EventAction::ProcessAll);
-        assert_eq!(classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::Both))), EventAction::ProcessLast);
-        assert_eq!(classify_event(EventKind::Remove(notify::event::RemoveKind::File)), EventAction::Ignore);
+        assert_eq!(
+            classify_event(EventKind::Access(AccessKind::Open(
+                notify::event::AccessMode::Read
+            ))),
+            EventAction::Ignore
+        );
+        assert_eq!(
+            classify_event(EventKind::Modify(ModifyKind::Metadata(
+                notify::event::MetadataKind::Any
+            ))),
+            EventAction::Ignore
+        );
+        assert_eq!(
+            classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::From))),
+            EventAction::Ignore
+        );
+        assert_eq!(
+            classify_event(EventKind::Create(notify::event::CreateKind::File)),
+            EventAction::ProcessAll
+        );
+        assert_eq!(
+            classify_event(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            EventAction::ProcessAll
+        );
+        assert_eq!(
+            classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::To))),
+            EventAction::ProcessAll
+        );
+        assert_eq!(
+            classify_event(EventKind::Modify(ModifyKind::Name(RenameMode::Both))),
+            EventAction::ProcessLast
+        );
+        assert_eq!(
+            classify_event(EventKind::Remove(notify::event::RemoveKind::File)),
+            EventAction::Ignore
+        );
     }
 }
