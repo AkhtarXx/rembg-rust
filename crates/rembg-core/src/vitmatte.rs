@@ -8,12 +8,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage};
 use parking_lot::Mutex;
 
 use crate::error::{RembgError, Result};
-use crate::image_ops::{f32_mask_to_gray, resize_mask_nearest, resize_rgb_bilinear, to_rgb8};
+use crate::image_ops::{
+    f32_mask_to_gray, resize_mask_bilinear, resize_mask_nearest, resize_rgb_bilinear, to_rgb8,
+};
 use crate::onnx::{OrtLoadOptions, OrtModel};
 use crate::session::Mask;
 use crate::{download, paths};
@@ -80,10 +81,6 @@ pub fn download_models(variant: Option<&str>) -> Result<PathBuf> {
     let (fname, sha256) = variant_spec(&variant)
         .ok_or_else(|| RembgError::Other(format!("unknown vitmatte_model {variant:?}")))?;
 
-    if let Some(existing) = paths::resolve_existing("vitmatte", fname) {
-        return Ok(existing);
-    }
-
     let url = format!("{BASE_URL}/{fname}");
     let hash = format!("sha256:{sha256}");
     let known_hash = if paths::checksum_disabled() {
@@ -91,6 +88,11 @@ pub fn download_models(variant: Option<&str>) -> Result<PathBuf> {
     } else {
         Some(hash.as_str())
     };
+    if let Some(existing) = crate::models::resolve_existing_verified("vitmatte", fname, known_hash)?
+    {
+        return Ok(existing);
+    }
+
     let model_dir = paths::model_dir("vitmatte");
     download::retrieve(&url, known_hash, fname, &model_dir, true)?;
     Ok(model_dir.join(fname))
@@ -191,12 +193,7 @@ pub fn alpha_from_output(
     if alpha.width() == target_w && alpha.height() == target_h {
         return Ok(alpha);
     }
-    Ok(image::imageops::resize(
-        &alpha,
-        target_w,
-        target_h,
-        FilterType::Triangle,
-    ))
+    Ok(resize_mask_bilinear(&alpha, target_w, target_h))
 }
 
 /// Refine a mask into an alpha matte for `image` using `ViTMatte`.

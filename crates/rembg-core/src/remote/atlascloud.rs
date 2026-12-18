@@ -10,7 +10,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT as USER_AGENT_HEAD
 use serde_json::{Value, json};
 
 use crate::error::{RembgError, Result};
-use crate::image_ops::{encode_png, extract_alpha, load_image, resize_mask_lanczos};
+use crate::image_ops::{encode_png, extract_alpha, load_image_no_orientation, resize_mask_lanczos};
 use crate::session::{PredictOptions, Session, SessionOptions};
 
 pub const API_BASE: &str = "https://api.atlascloud.ai";
@@ -230,7 +230,7 @@ impl AtlasCloudSession {
 
         let output_url = self.poll(&request_id)?;
         let cutout_bytes = self.fetch(&output_url)?;
-        let cutout = load_image(&cutout_bytes)?;
+        let cutout = load_image_no_orientation(&cutout_bytes)?;
         let mask = if has_alpha(&cutout) {
             extract_alpha(&cutout)
         } else {

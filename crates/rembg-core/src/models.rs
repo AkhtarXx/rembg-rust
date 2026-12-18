@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, Luma};
 
 use crate::error::{RembgError, Result};
+use crate::image_ops::{resize_mask_lanczos, resize_mask_nearest, resize_rgb};
 use crate::onnx::{OrtLoadOptions, OrtModel};
 use crate::session::{BoxSession, Mask, PredictOptions, Session, SessionOptions};
 
@@ -372,6 +372,34 @@ pub fn model_spec(name: &str) -> Option<&'static ModelSpec> {
     MODEL_SPECS.iter().find(|spec| spec.name == name)
 }
 
+/// Return whether `path` matches a pinned `alg:digest` checksum.
+pub fn file_matches_checksum(path: &Path, checksum: &str) -> Result<bool> {
+    let spec = crate::download::parse_hash(checksum)?;
+    Ok(crate::download::file_hash(path, spec.algorithm)? == spec.digest)
+}
+
+/// Resolve an existing model file, verifying it against `checksum` when given.
+///
+/// Returns `Ok(None)` when the file is missing or its contents do not match
+/// the pinned checksum, so callers can fall through to download/convert.
+pub fn resolve_existing_verified(
+    model_name: &str,
+    fname: &str,
+    checksum: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let Some(existing) = crate::paths::resolve_existing(model_name, fname) else {
+        return Ok(None);
+    };
+    let Some(checksum) = checksum else {
+        return Ok(Some(existing));
+    };
+    if file_matches_checksum(&existing, checksum)? {
+        Ok(Some(existing))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Download (or validate) the model files for `model_name`.
 pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<PathBuf> {
     match model_name {
@@ -379,11 +407,17 @@ pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<Path
         "sam" => return crate::sam::download_models(options).map(|(encoder, _)| encoder),
         "birefnet-general-fp16" => {
             let fname = "birefnet-general-fp16.onnx";
-            if let Some(existing) = crate::paths::resolve_existing(model_name, fname) {
+            // Always validate the source checkpoint before reusing the cached
+            // fp16 conversion: the converted file has no pinned checksum of
+            // its own, so its trust root is the verified source model.
+            let source = download_model("birefnet-general", options)?;
+            if let Some(existing) = crate::paths::resolve_existing(model_name, fname)
+                && std::fs::metadata(&existing)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+            {
                 return Ok(existing);
             }
 
-            let source = download_model("birefnet-general", options)?;
             let target_dir = crate::paths::model_dir(model_name);
             std::fs::create_dir_all(&target_dir)?;
             let target = target_dir.join(fname);
@@ -410,18 +444,18 @@ pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<Path
     }
 
     let fname = spec.filename;
-    if let Some(existing) = crate::paths::resolve_existing(model_name, fname) {
+    let known_hash = if crate::paths::checksum_disabled() {
+        None
+    } else {
+        spec.checksum
+    };
+    if let Some(existing) = resolve_existing_verified(model_name, fname, known_hash)? {
         return Ok(existing);
     }
 
     let url = spec
         .url
         .ok_or_else(|| RembgError::Other(format!("model '{model_name}' has no download URL")))?;
-    let known_hash = if crate::paths::checksum_disabled() {
-        None
-    } else {
-        spec.checksum
-    };
     crate::download::retrieve(
         url,
         known_hash,
@@ -482,7 +516,7 @@ pub fn normalize_image(
     let resized = if rgb.dimensions() == (width, height) {
         rgb
     } else {
-        image::imageops::resize(&rgb, width, height, FilterType::Lanczos3)
+        resize_rgb(&rgb, width, height)
     };
 
     let peak = resized
@@ -528,32 +562,23 @@ pub fn postprocess_output(
     }
 
     match mode {
-        OutputMode::MinMax { clip: _ } => Ok(vec![minmax_mask(
-            output, model_size, target_w, target_h, false,
+        OutputMode::MinMax { clip } => Ok(vec![minmax_mask(
+            output, model_size, target_w, target_h, false, clip,
         )?]),
         OutputMode::SigmoidMinMax => Ok(vec![minmax_mask(
-            output, model_size, target_w, target_h, true,
+            output, model_size, target_w, target_h, true, false,
         )?]),
         OutputMode::Clip01 => Ok(vec![clip01_mask(output, model_size, target_w, target_h)?]),
         OutputMode::ClothSeg => cloth_seg_masks(output, model_size, target_w, target_h, predict),
     }
 }
 
-fn stable_sigmoid(value: f32) -> f32 {
-    if value >= 0.0 {
-        1.0 / (1.0 + (-value).exp())
-    } else {
-        let exp = value.exp();
-        exp / (1.0 + exp)
-    }
-}
-
-fn resize_gray(image: &GrayImage, target_w: u32, target_h: u32, filter: FilterType) -> GrayImage {
-    if image.dimensions() == (target_w, target_h) {
-        image.clone()
-    } else {
-        image::imageops::resize(image, target_w, target_h, filter)
-    }
+/// Naive float32 sigmoid matching Python's `1 / (1 + np.exp(-x))`.
+///
+/// For very negative inputs `exp(-x)` overflows to infinity, yielding 0.0,
+/// exactly as NumPy does (unlike a stable formulation that keeps subnormals).
+fn naive_sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + (-value).exp())
 }
 
 fn minmax_mask(
@@ -562,6 +587,7 @@ fn minmax_mask(
     target_w: u32,
     target_h: u32,
     sigmoid_first: bool,
+    clip: bool,
 ) -> Result<Mask> {
     let size = model_size as usize;
     let count = size
@@ -574,20 +600,27 @@ fn minmax_mask(
         )));
     }
 
-    let values: Vec<f32> = output[..count]
-        .iter()
-        .map(|&value| {
-            if sigmoid_first {
-                stable_sigmoid(value)
-            } else {
-                value
-            }
-        })
-        .collect();
+    let sigmoid_values;
+    let values: &[f32] = if sigmoid_first {
+        sigmoid_values = output[..count]
+            .iter()
+            .map(|&value| naive_sigmoid(value))
+            .collect::<Vec<f32>>();
+        &sigmoid_values
+    } else {
+        &output[..count]
+    };
+
+    // NumPy's max/min propagate NaN, making every normalized value NaN and
+    // therefore 0 after casting to uint8.
+    if values.iter().any(|value| value.is_nan()) {
+        let labels = GrayImage::new(model_size, model_size);
+        return Ok(resize_mask_lanczos(&labels, target_w, target_h));
+    }
 
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
-    for &value in &values {
+    for &value in values {
         if value < min {
             min = value;
         }
@@ -596,23 +629,23 @@ fn minmax_mask(
         }
     }
 
-    let mut pixels = vec![0u8; count];
     let range = max - min;
-    if range > 1e-12 {
-        for (pixel, &value) in pixels.iter_mut().zip(&values) {
-            let normalized = ((value - min) / range).clamp(0.0, 1.0);
-            *pixel = (normalized * 255.0) as u8;
-        }
+    let mut pixels = vec![0u8; count];
+    for (pixel, &value) in pixels.iter_mut().zip(values) {
+        let normalized = (value - min) / range;
+        let normalized = if clip {
+            normalized.clamp(0.0, 1.0)
+        } else {
+            normalized
+        };
+        // Rust saturates NaN/Infinity to 0/255; NumPy casts NaN to 0 and for
+        // normalized finite values the result stays in 0..=255.
+        *pixel = (normalized * 255.0) as u8;
     }
 
     let labels = GrayImage::from_raw(model_size, model_size, pixels)
         .ok_or_else(|| RembgError::InvalidInput("invalid mask dimensions".into()))?;
-    Ok(resize_gray(
-        &labels,
-        target_w,
-        target_h,
-        FilterType::Lanczos3,
-    ))
+    Ok(resize_mask_lanczos(&labels, target_w, target_h))
 }
 
 fn clip01_mask(output: &[f32], model_size: u32, target_w: u32, target_h: u32) -> Result<Mask> {
@@ -633,7 +666,7 @@ fn clip01_mask(output: &[f32], model_size: u32, target_w: u32, target_h: u32) ->
         .collect();
     let mask = GrayImage::from_raw(model_size, model_size, pixels)
         .ok_or_else(|| RembgError::InvalidInput("invalid mask dimensions".into()))?;
-    Ok(resize_gray(&mask, target_w, target_h, FilterType::Lanczos3))
+    Ok(resize_mask_lanczos(&mask, target_w, target_h))
 }
 
 const CLOTH_UPPER: [u8; 4] = [0, 255, 0, 0];
@@ -694,13 +727,25 @@ fn cloth_seg_masks(
 
     let mut labels = vec![0u8; pixel_count];
     for (index, label) in labels.iter_mut().enumerate() {
+        // NumPy's argmax returns the first NaN if any class value is NaN, and
+        // the first maximum otherwise.
         let mut best_class = 0usize;
-        let mut best_value = output[index];
-        for class in 1..4 {
-            let value = output[class * pixel_count + index];
-            if value > best_value {
-                best_value = value;
+        let mut found_nan = false;
+        for class in 0..4 {
+            if output[class * pixel_count + index].is_nan() {
                 best_class = class;
+                found_nan = true;
+                break;
+            }
+        }
+        if !found_nan {
+            let mut best_value = output[index];
+            for class in 1..4 {
+                let value = output[class * pixel_count + index];
+                if value > best_value {
+                    best_value = value;
+                    best_class = class;
+                }
             }
         }
         *label = best_class as u8;
@@ -708,7 +753,7 @@ fn cloth_seg_masks(
 
     let label_image = GrayImage::from_raw(grid_w, grid_h, labels)
         .ok_or_else(|| RembgError::InvalidInput("invalid cloth label dimensions".into()))?;
-    let resized = resize_gray(&label_image, target_w, target_h, FilterType::Nearest);
+    let resized = resize_mask_nearest(&label_image, target_w, target_h);
 
     let category = predict
         .cc
