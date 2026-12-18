@@ -12,7 +12,11 @@
 #   docker run --rm -v "$PWD:/data" -v rembg_models:/data/rembg rembg \
 #     i /data/input.png /data/output.png
 
-FROM rust:1-bookworm AS builder
+# ONNX Runtime 1.31 prebuilt binaries need glibc >= 2.38 and matching libstdc++.
+FROM rust:1.100.1-slim-trixie AS builder
+
+# Use the toolchain baked into the image instead of rustup syncing `stable`.
+ENV RUSTUP_TOOLCHAIN=1.100.1
 
 ENV CARGO_TERM_COLOR=always
 
@@ -41,7 +45,7 @@ RUN mkdir -p /out/lib \
         -exec cp -Lv {} /out/lib/ \; \
     && install -m 0755 target/release/rembg /out/rembg
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 ENV REMBG_HOME=/data/rembg \
     LD_LIBRARY_PATH=/usr/local/lib
@@ -50,7 +54,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         libgomp1 \
-        libssl3 \
+        libssl3t64 \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 

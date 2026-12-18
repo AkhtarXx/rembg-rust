@@ -71,29 +71,8 @@ is why the runner copies it to `$env:TEMP\rembg-loadtest-home\models\u2net_custo
 on Windows (or the equivalent `$REMBG_HOME/models/u2net_custom/tiny.onnx` on
 Linux) and passes that path in `extras.model_path`.
 
-If you need to create a tiny model for local testing and `onnx` is installed
-(`pip install onnx numpy`), this produces a valid model whose output varies
-spatially so mask normalization stays well-defined:
-
-```python
-import numpy as np
-import onnx
-from onnx import TensorProto, helper, numpy_helper
-
-inp = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 320, 320])
-out = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, 320, 320])
-
-mean = helper.make_node("ReduceMean", ["input"], ["mean"], axes=[1], keepdims=1)
-ramp = np.linspace(0.0, 1.0, 320 * 320, dtype=np.float32).reshape(1, 1, 320, 320)
-ramp_init = numpy_helper.from_array(ramp, name="ramp")
-add = helper.make_node("Add", ["mean", "ramp"], ["output"])
-
-graph = helper.make_graph([mean, add], "tiny_u2net", [inp], [out], [ramp_init])
-model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
-model.ir_version = 8
-onnx.checker.check_model(model)
-onnx.save(model, "tiny.onnx")
-```
+The repository ships this tiny model at `tests/fixtures/onnx/tiny_u2net.onnx`,
+so no external tooling is needed to reproduce the load test.
 
 ## Running the 1,000,000-Request Test (Windows)
 
