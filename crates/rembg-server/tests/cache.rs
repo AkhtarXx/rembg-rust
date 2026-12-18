@@ -832,6 +832,10 @@ async fn pending_builds_are_capped_and_rejected_without_spawning()
         }));
     }
     wait_until("two pending entries", || cache.pending_len() == 2).await;
+    // Pending entries are inserted before the detached build tasks reach the
+    // blocking factory; wait for both factories to start so the assertion
+    // below does not depend on scheduling latency under load.
+    wait_until("two builder calls", || builder.calls() == 2).await;
 
     // Same-key waiters still join the existing pending build at the cap.
     let same_key = {
