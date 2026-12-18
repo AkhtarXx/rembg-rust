@@ -478,32 +478,14 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Decode and remove the background from input bytes.
 ///
-/// `rembg_core::remove_bytes` only sniffs formats by magic bytes, so TGA (which
-/// has no signature) fails there with "could not identify image format". The
-/// `p` command knows the file was accepted by [`is_image`], so fall back to an
-/// explicit TGA decode in that case.
+/// `rembg_core::remove_bytes` handles TGA through the shared decoder fallback
+/// (with the same dimension and allocation limits as every other format).
 fn remove_input_bytes(
     data: &[u8],
     session: &dyn Session,
     options: &RemoveOptions,
 ) -> rembg_core::Result<Vec<u8>> {
-    match rembg_core::remove_bytes(data, session, options) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) => {
-            let unidentified = matches!(
-                &error,
-                rembg_core::RembgError::InvalidInput(message)
-                    if message.contains("could not identify image format")
-            );
-            if !unidentified {
-                return Err(error);
-            }
-            let mut reader = image::ImageReader::new(std::io::Cursor::new(data));
-            reader.set_format(image::ImageFormat::Tga);
-            let image = reader.decode().map_err(rembg_core::RembgError::Image)?;
-            rembg_core::remove_to_png(&image, session, options)
-        }
-    }
+    rembg_core::remove_bytes(data, session, options)
 }
 
 fn absolute_path(path: &Path) -> PathBuf {

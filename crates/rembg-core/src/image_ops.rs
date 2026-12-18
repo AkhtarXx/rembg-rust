@@ -17,6 +17,12 @@ fn decode_image(data: &[u8], apply_orientation: bool) -> Result<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| RembgError::InvalidInput(format!("could not read image header: {e}")))?;
+    // TGA has no magic signature, so content sniffing cannot identify it. Try
+    // the TGA decoder as a fallback; its header validation rejects non-TGA
+    // bytes. Limits below still bound dimensions and allocations.
+    if reader.format().is_none() {
+        reader.set_format(ImageFormat::Tga);
+    }
     // Bound decoder allocations and dimensions to resist decompression bombs.
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32_768);
