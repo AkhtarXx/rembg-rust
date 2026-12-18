@@ -1,4 +1,4 @@
-# general things to ignore
+﻿# general things to ignore
 build/
 dist/
 .venv/
@@ -34,6 +34,7 @@ poetry.lock
 
 # Model weights, temporary downloads, and local rembg data
 *.onnx
+!tests/fixtures/onnx/*.onnx
 *.onnx.tmp
 *.part
 .rembg/

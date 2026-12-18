@@ -1,4 +1,4 @@
-# Contributing
+﻿# Contributing
 
 Thank you for improving rembg. This repository is the Rust port of the original
 Python project; see [README.md](README.md) and
@@ -65,7 +65,7 @@ unless you have run it and recorded the results.
   environment variables, or Docker images change.
 - Add or update tests for bug fixes and new behavior.
 - Make sure the Markdown stays lint-clean with `.markdownlint.yaml`.
-- Do not commit generated build artifacts, model files (`*.onnx`, `*.part`),
+- Do not commit generated build artifacts, production model files (`*.onnx`, `*.part`) — the tiny checked-in `tests/fixtures/onnx/*.onnx` test fixtures are the exception —
   `.rembg/` or `.u2net/` directories, load-test reports, or local environment
   files. `Cargo.lock` is committed for this workspace.
 - Do not commit secrets, API keys, tokens, certificates, or `.env`/`.dev.vars`

@@ -1,4 +1,4 @@
-# Benchmarks and verification
+﻿# Benchmarks and verification
 
 All numbers below were produced by real runs on 2026-12-18. No numbers are
 estimated or mocked. Raw reports from local runs are kept outside the repository
@@ -9,7 +9,7 @@ estimated or mocked. Raw reports from local runs are kept outside the repository
 | Test | Scope | Result |
 | --- | --- | --- |
 | Workspace test suite | 304 tests across core, server, CLI, load generator | **304 passed, 0 failed** |
-| Real model parity (`u2netp`) | Rust CLI vs original Python on `anime-girl-1.jpg` | mask IoU **0.9986**, alpha MAE **0.082**, RGB MAE **0.033** |
+| Real model parity (`u2netp`) | Rust CLI vs original Python on `anime-girl-1.jpg` | mask IoU **0.9986**, alpha MAE **0.082**, RGB MAE **0.033** (container comparison: **0.025**) |
 | Local 500k load test | 500,000 real HTTP + real ONNX inference requests, concurrency 64 | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, 23.2 min |
 | Local container benchmark | Rust vs Python, Docker 2 CPU / 4 GB, `u2netp` | Rust cold start 0.31 s vs Python 113.6 s; memory 539 MiB vs 2.95 GiB |
 
