@@ -1,0 +1,88 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rembg-core",
+    "crates/rembg-server",
+    "crates/rembg-cli",
+    "crates/rembg-loadtest",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Daniel Gatis", "Rust port contributors"]
+repository = "https://github.com/AkhtarXx/rembg"
+homepage = "https://github.com/danielgatis/rembg"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = { version = "0.8.9", features = ["multipart", "http2", "tokio"] }
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.6", features = ["derive", "env"] }
+futures-util = "0.3"
+half = "2.7"
+hex = "0.4"
+http = "1.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "tga", "pnm", "ico", "qoi", "rayon"] }
+indicatif = "0.18"
+ipnet = "2.11"
+md-5 = "0.10"
+multer = "3.1"
+notify = "9.0"
+ort = "=2.0.0-rc.15"
+parking_lot = "0.12"
+reqwest = { version = "0.13.5", features = ["blocking", "json", "multipart", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.25"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.18", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+wildcard_imports = "allow"
+struct_excessive_bools = "allow"
+unnecessary_wraps = "allow"
+items_after_statements = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

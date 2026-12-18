@@ -1,0 +1,53 @@
+# general things to ignore
+build/
+dist/
+.venv/
+.direnv/
+*.egg-info/
+*.egg
+*.py[cod]
+__pycache__/
+*.so
+*~
+.env
+.env.*
+.envrc
+.idea
+.vscode/
+.pytest_cache
+
+# due to using tox and pytest
+.tox
+.cache
+.mypy_cache
+.ruff_cache
+
+# Poetry (legacy Python packaging)
+poetry.lock
+
+# Rust build artifacts
+/target
+**/*.rs.bk
+**/*.pdb
+**/*.dSYM/
+# Keep Cargo.lock committed for the binary/workspace.
+
+# Model weights, temporary downloads, and local rembg data
+*.onnx
+*.onnx.tmp
+*.part
+.rembg/
+.u2net/
+data/
+
+# Load test reports and test failure output
+/loadtest-reports/
+/loadtest-results/
+*.loadtest.json
+tests/failures/
+
+# Node dependencies
+node_modules/
+
+# Claude Code
+.claude/

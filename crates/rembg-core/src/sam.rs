@@ -1,0 +1,813 @@
+//! Segment Anything (SAM) encoder/decoder session and prompt handling.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use image::{DynamicImage, GrayImage, Luma, RgbImage};
+use serde_json::Value;
+
+use crate::download;
+use crate::error::{RembgError, Result};
+use crate::onnx::{OrtLoadOptions, OrtModel};
+use crate::paths;
+use crate::session::{Mask, PredictOptions, Session, SessionOptions};
+
+pub const INPUT_HEIGHT: u32 = 684;
+pub const INPUT_WIDTH: u32 = 1024;
+pub const ENCODER_SIDE: u32 = 1024;
+
+const DEFAULT_SAM_MODEL: &str = "sam_vit_b_01ec64";
+const RELEASE_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
+const VIT_H_ENCODER_FNAME: &str = "sam_vit_h_4b8939.encoder.onnx";
+const VIT_H_SIDECAR_FNAME: &str = "sam_vit_h_4b8939.encoder_data.bin";
+
+/// Allowlisted SAM checkpoint names.
+pub const SAM_MODELS: &[&str] = &["sam_vit_b_01ec64", "sam_vit_l_0b3195", "sam_vit_h_4b8939"];
+
+/// md5 of every SAM release asset, keyed by filename.
+///
+/// `sam_model` reaches this module straight from the public `extras` payload
+/// of `/api/remove`, and its value is interpolated into both download URLs and
+/// local filenames, so a name outside [`SAM_MODELS`] is rejected before it can
+/// steer a path or a URL. The digests pin what is fetched.
+pub const SAM_CHECKSUMS: &[(&str, &str)] = &[
+    (
+        "sam_vit_b_01ec64.encoder.onnx",
+        "md5:a780f8ba09bceceaa1435724ed354848",
+    ),
+    (
+        "sam_vit_b_01ec64.decoder.onnx",
+        "md5:c4218b16ec1cb09889fcd6eb7a42a7c9",
+    ),
+    (
+        "sam_vit_b_01ec64.encoder.quant.onnx",
+        "md5:26fc0e01d2fa34ed2d3f91259118482d",
+    ),
+    (
+        "sam_vit_b_01ec64.decoder.quant.onnx",
+        "md5:45391530307d1aee79b2a1507769e6c7",
+    ),
+    (
+        "sam_vit_l_0b3195.encoder.onnx",
+        "md5:6e7c5e3e97b50a9e833e55062ae35182",
+    ),
+    (
+        "sam_vit_l_0b3195.decoder.onnx",
+        "md5:dc760a2912862c05ec3ac2658162a1b5",
+    ),
+    (
+        "sam_vit_l_0b3195.encoder.quant.onnx",
+        "md5:83f7fe08c2f8b94b6d08c3e44cf1de0e",
+    ),
+    (
+        "sam_vit_l_0b3195.decoder.quant.onnx",
+        "md5:e78ca201f5ae92288945623f48088b7c",
+    ),
+    (
+        "sam_vit_h_4b8939.encoder.onnx",
+        "md5:2630bbbf7f256ff82455ecce70467734",
+    ),
+    (
+        "sam_vit_h_4b8939.decoder.onnx",
+        "md5:2241a15c7c5e5b6ac018223d1a795a94",
+    ),
+    (
+        "sam_vit_h_4b8939.encoder.quant.onnx",
+        "md5:391503beb5e5d7d1ae6f55d0cecabd50",
+    ),
+    (
+        "sam_vit_h_4b8939.decoder.quant.onnx",
+        "md5:4c86ebeecbe2e6325203b641b8702a5b",
+    ),
+    (
+        "sam_vit_h_4b8939.encoder_data.1.bin",
+        "md5:22316455879cd64f1414bc2cc84772ab",
+    ),
+    (
+        "sam_vit_h_4b8939.encoder_data.2.bin",
+        "md5:3ca4efe12cd9a686e60364a628546440",
+    ),
+    (
+        "sam_vit_h_4b8939.encoder_data.3.bin",
+        "md5:635041e6eac1c3e6ac7eceeef1ed1f38",
+    ),
+];
+
+/// Return the pinned digest for a SAM release asset.
+///
+/// Returns `None` when `MODEL_CHECKSUM_DISABLED` is set, matching the Python
+/// `known_hash` helper.
+pub fn known_hash(fname: &str) -> Option<&'static str> {
+    if paths::checksum_disabled() {
+        return None;
+    }
+    SAM_CHECKSUMS
+        .iter()
+        .find_map(|&(name, hash)| (name == fname).then_some(hash))
+}
+
+/// Validate `sam_model` before any filesystem or network work happens.
+fn validate_sam_model(model_name: &str) -> Result<()> {
+    if SAM_MODELS.contains(&model_name) {
+        return Ok(());
+    }
+    let mut expected = SAM_MODELS.to_vec();
+    expected.sort_unstable();
+    Err(RembgError::InvalidInput(format!(
+        "unknown sam_model {model_name:?}; expected one of {}",
+        expected.join(", ")
+    )))
+}
+
+/// Download SAM encoder/decoder files (plus the vit_h sidecar blob).
+pub fn download_models(options: &SessionOptions) -> Result<(PathBuf, PathBuf)> {
+    let model_name = options.sam_model.as_deref().unwrap_or(DEFAULT_SAM_MODEL);
+    // Reject names outside the allowlist before touching paths or the network.
+    validate_sam_model(model_name)?;
+
+    let mut fname_encoder = format!("{model_name}.encoder.onnx");
+    let mut fname_decoder = format!("{model_name}.decoder.onnx");
+    if options.sam_quant {
+        fname_encoder = format!("{model_name}.encoder.quant.onnx");
+        fname_decoder = format!("{model_name}.decoder.quant.onnx");
+    }
+
+    let existing_encoder = paths::resolve_existing("sam", &fname_encoder);
+    let existing_decoder = paths::resolve_existing("sam", &fname_decoder);
+
+    // The large encoder loads `encoder_data.bin` as a sidecar from its own
+    // directory, so encoder and blob have to stay together. Only reuse a
+    // previous download when the whole set is present in one place.
+    if let (Some(encoder), Some(decoder)) = (existing_encoder, existing_decoder) {
+        let encoder_dir = encoder.parent();
+        let same_dir = encoder_dir == decoder.parent();
+        let needs_blob = fname_encoder == VIT_H_ENCODER_FNAME;
+        let blob_ok =
+            !needs_blob || encoder_dir.is_some_and(|dir| dir.join(VIT_H_SIDECAR_FNAME).exists());
+        if same_dir && blob_ok {
+            return Ok((encoder, decoder));
+        }
+    }
+
+    let target = paths::model_dir("sam");
+    std::fs::create_dir_all(&target)?;
+
+    let encoder_url = format!("{RELEASE_URL}{fname_encoder}");
+    download::retrieve(
+        &encoder_url,
+        known_hash(&fname_encoder),
+        &fname_encoder,
+        &target,
+        true,
+    )?;
+
+    let decoder_url = format!("{RELEASE_URL}{fname_decoder}");
+    download::retrieve(
+        &decoder_url,
+        known_hash(&fname_decoder),
+        &fname_decoder,
+        &target,
+        true,
+    )?;
+
+    let sidecar_path = target.join(VIT_H_SIDECAR_FNAME);
+    if fname_encoder == VIT_H_ENCODER_FNAME && !sidecar_path.exists() {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".sam_vit_h_4b8939.encoder_data.")
+            .suffix(".tmp")
+            .tempfile_in(&target)?;
+        {
+            let mut writer = BufWriter::new(&mut tmp);
+            for part in 1..=3u32 {
+                let part_fname = format!("sam_vit_h_4b8939.encoder_data.{part}.bin");
+                let part_url = format!("{RELEASE_URL}{part_fname}");
+                download::retrieve(
+                    &part_url,
+                    known_hash(&part_fname),
+                    &part_fname,
+                    &target,
+                    true,
+                )?;
+
+                let part_path = target.join(&part_fname);
+                let mut part_file = File::open(&part_path)?;
+                std::io::copy(&mut part_file, &mut writer)?;
+                drop(part_file);
+                std::fs::remove_file(&part_path)?;
+            }
+            writer.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        let _persisted = tmp.persist(&sidecar_path).map_err(|error| error.error)?;
+    }
+
+    Ok((target.join(&fname_encoder), target.join(&fname_decoder)))
+}
+
+/// Compute the resized dimensions preserving aspect ratio, matching
+/// `get_preprocess_shape`.
+pub fn get_preprocess_shape(old_h: u32, old_w: u32, long_side: u32) -> (u32, u32) {
+    let max_side = old_h.max(old_w);
+    if max_side == 0 {
+        return (0, 0);
+    }
+    let scale = f64::from(long_side) / f64::from(max_side);
+    let new_h = (f64::from(old_h) * scale + 0.5).floor() as u32;
+    let new_w = (f64::from(old_w) * scale + 0.5).floor() as u32;
+    (new_h, new_w)
+}
+
+/// Rescale point coordinates from `original_size` to the preprocessed size.
+pub fn apply_coords(
+    points: &[[f64; 2]],
+    original_size: (u32, u32),
+    target_length: u32,
+) -> Vec<[f64; 2]> {
+    let (old_h, old_w) = original_size;
+    let (new_h, new_w) = get_preprocess_shape(old_h, old_w, target_length);
+    let scale_x = f64::from(new_w) / f64::from(old_w);
+    let scale_y = f64::from(new_h) / f64::from(old_h);
+    points
+        .iter()
+        .map(|&[x, y]| [x * scale_x, y * scale_y])
+        .collect()
+}
+
+/// Invert a 3x3 matrix, returning `None` for singular or non-finite matrices.
+pub fn invert_3x3(matrix: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = *matrix;
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let result = [
+        [
+            (e * i - f * h) * inv_det,
+            (c * h - b * i) * inv_det,
+            (b * f - c * e) * inv_det,
+        ],
+        [
+            (f * g - d * i) * inv_det,
+            (a * i - c * g) * inv_det,
+            (c * d - a * f) * inv_det,
+        ],
+        [
+            (d * h - e * g) * inv_det,
+            (b * g - a * h) * inv_det,
+            (a * e - b * d) * inv_det,
+        ],
+    ];
+    if result.iter().flatten().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(result)
+}
+
+/// Invert a 2x3 affine matrix as a full 3x3 homogeneous matrix.
+pub fn invert_affine(matrix: &[[f64; 3]; 2]) -> Option<[[f64; 3]; 3]> {
+    invert_3x3(&[matrix[0], matrix[1], [0.0, 0.0, 1.0]])
+}
+
+/// Warp a float HWC image with an affine matrix using bilinear sampling.
+///
+/// The matrix maps source coordinates to destination coordinates. Sampling
+/// matches `scipy.ndimage.map_coordinates(..., order=1, mode="constant",
+/// cval=0)`: coordinates outside `[0, width-1] x [0, height-1]` sample zero.
+pub fn warp_affine_f64(
+    image: &[f64],
+    w: u32,
+    h: u32,
+    channels: usize,
+    matrix: &[[f64; 3]; 2],
+    out_w: u32,
+    out_h: u32,
+) -> Vec<f64> {
+    let out_len = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .unwrap_or(0);
+    let mut output = vec![0.0; out_len];
+    if out_len == 0 || w == 0 || h == 0 || channels == 0 {
+        return output;
+    }
+    let Some(inverse) = invert_affine(matrix) else {
+        return output;
+    };
+
+    let width = w as usize;
+    let height = h as usize;
+    let out_width = out_w as usize;
+    let max_x = f64::from(w - 1);
+    let max_y = f64::from(h - 1);
+    let [inv00, inv01, inv02] = inverse[0];
+    let [inv10, inv11, inv12] = inverse[1];
+
+    for out_y in 0..out_h {
+        let y = f64::from(out_y);
+        for out_x in 0..out_w {
+            let x = f64::from(out_x);
+            let src_x = inv00 * x + inv01 * y + inv02;
+            let src_y = inv10 * x + inv11 * y + inv12;
+            if !src_x.is_finite()
+                || !src_y.is_finite()
+                || src_x < 0.0
+                || src_x > max_x
+                || src_y < 0.0
+                || src_y > max_y
+            {
+                continue;
+            }
+
+            let x0 = src_x.floor() as usize;
+            let y0 = src_y.floor() as usize;
+            let x1 = (x0 + 1).min(width - 1);
+            let y1 = (y0 + 1).min(height - 1);
+            let fx = src_x - x0 as f64;
+            let fy = src_y - y0 as f64;
+
+            let weight00 = (1.0 - fy) * (1.0 - fx);
+            let weight01 = (1.0 - fy) * fx;
+            let weight10 = fy * (1.0 - fx);
+            let weight11 = fy * fx;
+
+            let index00 = (y0 * width + x0) * channels;
+            let index01 = (y0 * width + x1) * channels;
+            let index10 = (y1 * width + x0) * channels;
+            let index11 = (y1 * width + x1) * channels;
+            let out_index = ((out_y as usize) * out_width + out_x as usize) * channels;
+
+            for channel in 0..channels {
+                let value00 = image.get(index00 + channel).copied().unwrap_or(0.0);
+                let value01 = image.get(index01 + channel).copied().unwrap_or(0.0);
+                let value10 = image.get(index10 + channel).copied().unwrap_or(0.0);
+                let value11 = image.get(index11 + channel).copied().unwrap_or(0.0);
+                output[out_index + channel] = weight00 * value00
+                    + weight01 * value01
+                    + weight10 * value10
+                    + weight11 * value11;
+            }
+        }
+    }
+
+    output
+}
+
+/// Warp an 8-bit RGB image with an affine matrix, matching `warp_affine`.
+pub fn warp_affine_rgb(
+    image: &RgbImage,
+    matrix: &[[f64; 3]; 2],
+    out_w: u32,
+    out_h: u32,
+) -> RgbImage {
+    let source: Vec<f64> = image
+        .as_raw()
+        .iter()
+        .map(|&value| f64::from(value))
+        .collect();
+    let warped = warp_affine_f64(
+        &source,
+        image.width(),
+        image.height(),
+        3,
+        matrix,
+        out_w,
+        out_h,
+    );
+    let bytes: Vec<u8> = warped
+        .into_iter()
+        .map(|value| value.clamp(0.0, 255.0) as u8)
+        .collect();
+    RgbImage::from_raw(out_w, out_h, bytes).unwrap_or_else(|| RgbImage::new(out_w, out_h))
+}
+
+/// A validated SAM prompt point with its SAM label.
+///
+/// Rectangles are expanded into two points with labels 2 and 3, matching
+/// `get_input_points`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptMark {
+    pub point: [f64; 2],
+    pub label: f64,
+}
+
+fn invalid_prompt(message: impl Into<String>) -> RembgError {
+    RembgError::InvalidPrompt(message.into())
+}
+
+fn json_integer(value: &Value) -> Option<f64> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    if number.is_i64() {
+        number.as_i64().map(|value| value as f64)
+    } else if number.is_u64() {
+        number.as_u64().map(|value| value as f64)
+    } else {
+        // JSON Schema treats finite numbers with a zero fractional part as
+        // integers; fastjsonschema accepts `1.0` for an integer field.
+        number
+            .as_f64()
+            .filter(|value| value.is_finite() && value.fract() == 0.0)
+    }
+}
+
+fn json_number(value: &Value, context: &str) -> Result<f64> {
+    match value {
+        Value::Number(number) => number
+            .as_f64()
+            .ok_or_else(|| invalid_prompt(format!("{context} must be a number"))),
+        _ => Err(invalid_prompt(format!("{context} must be a number"))),
+    }
+}
+
+/// Validate a SAM prompt and expand it into point marks.
+///
+/// A missing prompt (`None`) defaults to a single foreground point at the
+/// centre of the image. Schema validation mirrors the fastjsonschema check in
+/// the Python session: an array of objects with optional string `type`,
+/// integer `label`, and numeric-array `data`. Point and rectangle marks must
+/// also have well-formed data, otherwise [`RembgError::InvalidPrompt`] is
+/// returned. Marks with other `type` values are ignored, like
+/// `get_input_points`.
+pub fn validate_prompt(
+    prompt: Option<&Value>,
+    original_size: (u32, u32),
+) -> Result<Vec<PromptMark>> {
+    let Some(value) = prompt else {
+        let (height, width) = original_size;
+        return Ok(vec![PromptMark {
+            point: [f64::from(width / 2), f64::from(height / 2)],
+            label: 1.0,
+        }]);
+    };
+
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid_prompt("prompt must be an array of marks"))?;
+
+    // Schema pass, equivalent to the fastjsonschema check in Python.
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| invalid_prompt(format!("mark {index} must be an object")))?;
+        if let Some(kind) = object.get("type") {
+            if !kind.is_string() {
+                return Err(invalid_prompt(format!(
+                    "mark {index} field 'type' must be a string"
+                )));
+            }
+        }
+        if let Some(label) = object.get("label") {
+            if json_integer(label).is_none() {
+                return Err(invalid_prompt(format!(
+                    "mark {index} field 'label' must be an integer"
+                )));
+            }
+        }
+        if let Some(data) = object.get("data") {
+            let data_items = data.as_array().ok_or_else(|| {
+                invalid_prompt(format!(
+                    "mark {index} field 'data' must be an array of numbers"
+                ))
+            })?;
+            for (data_index, element) in data_items.iter().enumerate() {
+                if !matches!(element, Value::Number(_)) {
+                    return Err(invalid_prompt(format!(
+                        "mark {index} field 'data[{data_index}]' must be a number"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Conversion pass, equivalent to get_input_points plus validation of the
+    // keys it reads (the schema does not require them).
+    let mut marks = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| invalid_prompt(format!("mark {index} must be an object")))?;
+        let kind = object
+            .get("type")
+            .ok_or_else(|| invalid_prompt(format!("mark {index} is missing field 'type'")))?
+            .as_str()
+            .ok_or_else(|| invalid_prompt(format!("mark {index} field 'type' must be a string")))?;
+        match kind {
+            "point" => {
+                let data = object.get("data").ok_or_else(|| {
+                    invalid_prompt(format!("point mark {index} is missing field 'data'"))
+                })?;
+                let data = data.as_array().ok_or_else(|| {
+                    invalid_prompt(format!(
+                        "point mark {index} field 'data' must be an array of numbers"
+                    ))
+                })?;
+                if data.len() < 2 {
+                    return Err(invalid_prompt(format!(
+                        "point mark {index} requires at least two coordinates"
+                    )));
+                }
+                let x = json_number(&data[0], "point x coordinate")?;
+                let y = json_number(&data[1], "point y coordinate")?;
+                let label = object.get("label").ok_or_else(|| {
+                    invalid_prompt(format!("point mark {index} is missing field 'label'"))
+                })?;
+                let label = json_integer(label).ok_or_else(|| {
+                    invalid_prompt(format!(
+                        "point mark {index} field 'label' must be an integer"
+                    ))
+                })?;
+                marks.push(PromptMark {
+                    point: [x, y],
+                    label,
+                });
+            }
+            "rectangle" => {
+                let data = object.get("data").ok_or_else(|| {
+                    invalid_prompt(format!("rectangle mark {index} is missing field 'data'"))
+                })?;
+                let data = data.as_array().ok_or_else(|| {
+                    invalid_prompt(format!(
+                        "rectangle mark {index} field 'data' must be an array of numbers"
+                    ))
+                })?;
+                if data.len() < 4 {
+                    return Err(invalid_prompt(format!(
+                        "rectangle mark {index} requires four coordinates"
+                    )));
+                }
+                let x1 = json_number(&data[0], "rectangle x1 coordinate")?;
+                let y1 = json_number(&data[1], "rectangle y1 coordinate")?;
+                let x2 = json_number(&data[2], "rectangle x2 coordinate")?;
+                let y2 = json_number(&data[3], "rectangle y2 coordinate")?;
+                marks.push(PromptMark {
+                    point: [x1, y1],
+                    label: 2.0,
+                });
+                marks.push(PromptMark {
+                    point: [x2, y2],
+                    label: 3.0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(marks)
+}
+
+/// Split validated prompt marks into point coordinates and labels.
+pub fn get_input_points(marks: &[PromptMark]) -> (Vec<[f64; 2]>, Vec<f64>) {
+    let mut points = Vec::with_capacity(marks.len());
+    let mut labels = Vec::with_capacity(marks.len());
+    for mark in marks {
+        points.push(mark.point);
+        labels.push(mark.label);
+    }
+    (points, labels)
+}
+
+/// A loaded SAM session. The encoder runs once per image; the decoder can be
+/// queried repeatedly with different prompts via [`SamSession::prepare_image`].
+pub struct SamSession {
+    encoder: Arc<OrtModel>,
+    decoder: Arc<OrtModel>,
+}
+
+impl SamSession {
+    pub fn new(options: &SessionOptions) -> Result<Self> {
+        let (encoder_path, decoder_path) = download_models(options)?;
+        let threads = options.threads.or_else(|| {
+            std::env::var("OMP_NUM_THREADS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+        });
+        let load_options = OrtLoadOptions {
+            threads,
+            providers: options.providers.clone(),
+        };
+        let encoder = Arc::new(OrtModel::load(&encoder_path, &load_options)?);
+        let decoder = Arc::new(OrtModel::load(&decoder_path, &load_options)?);
+        Ok(Self { encoder, decoder })
+    }
+
+    pub fn prepare_image(&self, image: &DynamicImage) -> Result<PreparedSamImage> {
+        let rgb = image.to_rgb8();
+        let width = rgb.width();
+        let height = rgb.height();
+        if width == 0 || height == 0 {
+            return Err(RembgError::InvalidInput(
+                "SAM input image has zero width or height".into(),
+            ));
+        }
+
+        let scale_x = f64::from(INPUT_WIDTH) / f64::from(width);
+        let scale_y = f64::from(INPUT_HEIGHT) / f64::from(height);
+        let scale = scale_x.min(scale_y);
+        let transform_2x3 = [[scale, 0.0, 0.0], [0.0, scale, 0.0]];
+        let transform = [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, 1.0]];
+
+        let warped = warp_affine_rgb(&rgb, &transform_2x3, INPUT_WIDTH, INPUT_HEIGHT);
+        let encoder_input: Vec<f32> = warped
+            .as_raw()
+            .iter()
+            .map(|&value| f32::from(value))
+            .collect();
+        // Match Python's 3D HWC array shape: the SAM encoder asset takes the
+        // warped image directly as [INPUT_HEIGHT, INPUT_WIDTH, 3] float32.
+        let encoder_shape = vec![i64::from(INPUT_HEIGHT), i64::from(INPUT_WIDTH), 3];
+        let (embedding_shape, embedding) = self.encoder.run(encoder_shape, encoder_input)?;
+        if embedding_shape.is_empty() || embedding.is_empty() {
+            return Err(RembgError::Ort(
+                "SAM encoder returned an empty embedding".into(),
+            ));
+        }
+        let expected_len = embedding_shape.iter().try_fold(1usize, |acc, &dim| {
+            let dim = usize::try_from(dim).ok()?;
+            acc.checked_mul(dim)
+        });
+        if expected_len != Some(embedding.len()) {
+            return Err(RembgError::Ort(format!(
+                "SAM encoder returned inconsistent embedding shape {embedding_shape:?} for {} values",
+                embedding.len()
+            )));
+        }
+
+        Ok(PreparedSamImage {
+            decoder: Arc::clone(&self.decoder),
+            embedding_shape,
+            embedding,
+            original_size: (height, width),
+            transform,
+        })
+    }
+}
+
+/// Image embedding plus the decoder needed to answer repeated prompts.
+pub struct PreparedSamImage {
+    decoder: Arc<OrtModel>,
+    embedding_shape: Vec<i64>,
+    embedding: Vec<f32>,
+    original_size: (u32, u32),
+    transform: [[f64; 3]; 3],
+}
+
+impl PreparedSamImage {
+    pub fn predict(&self, prompt: Option<&Value>) -> Result<Vec<Mask>> {
+        let marks = validate_prompt(prompt, self.original_size)?;
+        let (input_points, input_labels) = get_input_points(&marks);
+
+        let mut coords = input_points;
+        coords.push([0.0, 0.0]);
+        let mut labels: Vec<f32> = input_labels.into_iter().map(|label| label as f32).collect();
+        labels.push(-1.0);
+
+        let scaled = apply_coords(&coords, (INPUT_HEIGHT, INPUT_WIDTH), ENCODER_SIDE);
+        let point_count = i64::try_from(scaled.len())
+            .map_err(|_| RembgError::Ort("too many SAM prompt points".into()))?;
+        let mut point_coords = Vec::with_capacity(scaled.len() * 2);
+        for [x, y] in scaled {
+            let out_x = self.transform[0][0] * x + self.transform[0][1] * y + self.transform[0][2];
+            let out_y = self.transform[1][0] * x + self.transform[1][1] * y + self.transform[1][2];
+            point_coords.push(out_x as f32);
+            point_coords.push(out_y as f32);
+        }
+
+        let mask_input = vec![0.0f32; 256 * 256];
+        let inputs = vec![
+            (
+                "image_embeddings",
+                self.embedding_shape.clone(),
+                self.embedding.clone(),
+            ),
+            ("point_coords", vec![1, point_count, 2], point_coords),
+            ("point_labels", vec![1, point_count], labels),
+            ("mask_input", vec![1, 1, 256, 256], mask_input),
+            ("has_mask_input", vec![1], vec![0.0f32]),
+            (
+                "orig_im_size",
+                vec![2],
+                vec![INPUT_HEIGHT as f32, INPUT_WIDTH as f32],
+            ),
+        ];
+
+        let outputs = self.decoder.run_named(inputs)?;
+        let (mask_shape, mask_data) = outputs
+            .into_iter()
+            .next()
+            .ok_or_else(|| RembgError::Ort("SAM decoder returned no outputs".into()))?;
+        if mask_shape.len() != 4 {
+            return Err(RembgError::Ort(format!(
+                "SAM decoder returned masks with rank {}, expected 4 (shape {mask_shape:?})",
+                mask_shape.len()
+            )));
+        }
+        let dims: Vec<usize> = mask_shape
+            .iter()
+            .map(|&dim| {
+                usize::try_from(dim).map_err(|_| {
+                    RembgError::Ort(format!(
+                        "SAM decoder returned invalid mask shape {mask_shape:?}"
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let [batch, num_masks, mask_h, mask_w] = [dims[0], dims[1], dims[2], dims[3]];
+        if batch == 0 || num_masks == 0 || mask_h == 0 || mask_w == 0 {
+            return Err(RembgError::Ort(format!(
+                "SAM decoder returned empty masks with shape {mask_shape:?}"
+            )));
+        }
+        let mask_h_u32 = u32::try_from(mask_h).map_err(|_| {
+            RembgError::Ort(format!(
+                "SAM decoder returned oversized mask height in shape {mask_shape:?}"
+            ))
+        })?;
+        let mask_w_u32 = u32::try_from(mask_w).map_err(|_| {
+            RembgError::Ort(format!(
+                "SAM decoder returned oversized mask width in shape {mask_shape:?}"
+            ))
+        })?;
+        let expected_len = batch
+            .checked_mul(num_masks)
+            .and_then(|value| value.checked_mul(mask_h))
+            .and_then(|value| value.checked_mul(mask_w));
+        if expected_len != Some(mask_data.len()) {
+            return Err(RembgError::Ort(format!(
+                "SAM decoder returned shape {mask_shape:?} inconsistent with {} values",
+                mask_data.len()
+            )));
+        }
+
+        let inverse = invert_3x3(&self.transform)
+            .ok_or_else(|| RembgError::Matting("SAM transform matrix is singular".into()))?;
+        let inverse_2x3 = [
+            [inverse[0][0], inverse[0][1], inverse[0][2]],
+            [inverse[1][0], inverse[1][1], inverse[1][2]],
+        ];
+        let (orig_h, orig_w) = self.original_size;
+        let output_len = (orig_w as usize)
+            .checked_mul(orig_h as usize)
+            .ok_or_else(|| RembgError::Matting("SAM mask dimensions overflow".into()))?;
+        let plane = mask_h
+            .checked_mul(mask_w)
+            .ok_or_else(|| RembgError::Ort("SAM mask plane size overflow".into()))?;
+        let mut union = vec![false; output_len];
+        for mask_index in 0..num_masks {
+            let start = mask_index
+                .checked_mul(plane)
+                .ok_or_else(|| RembgError::Ort("SAM mask offset overflow".into()))?;
+            let end = start
+                .checked_add(plane)
+                .ok_or_else(|| RembgError::Ort("SAM mask offset overflow".into()))?;
+            let mask_slice = mask_data.get(start..end).ok_or_else(|| {
+                RembgError::Ort("SAM decoder mask data shorter than its shape".into())
+            })?;
+            let mask_f64: Vec<f64> = mask_slice.iter().map(|&value| f64::from(value)).collect();
+            let warped = warp_affine_f64(
+                &mask_f64,
+                mask_w_u32,
+                mask_h_u32,
+                1,
+                &inverse_2x3,
+                orig_w,
+                orig_h,
+            );
+            if warped.len() != union.len() {
+                return Err(RembgError::Matting(format!(
+                    "warped SAM mask has {} values, expected {}",
+                    warped.len(),
+                    union.len()
+                )));
+            }
+            for (flag, &value) in union.iter_mut().zip(warped.iter()) {
+                if value > 0.0 {
+                    *flag = true;
+                }
+            }
+        }
+
+        let mask = GrayImage::from_fn(orig_w, orig_h, |x, y| {
+            let index = (y as usize) * (orig_w as usize) + (x as usize);
+            let active = union.get(index).copied().unwrap_or(false);
+            Luma([if active { 255 } else { 0 }])
+        });
+        Ok(vec![mask])
+    }
+}
+
+impl Session for SamSession {
+    fn model_name(&self) -> &str {
+        "sam"
+    }
+
+    fn predict(&self, image: &DynamicImage, options: &PredictOptions) -> Result<Vec<GrayImage>> {
+        // Validate before encoding so malformed prompts fail cheaply.
+        validate_prompt(options.sam_prompt.as_ref(), (image.height(), image.width()))?;
+        let prepared = self.prepare_image(image)?;
+        prepared.predict(options.sam_prompt.as_ref())
+    }
+}

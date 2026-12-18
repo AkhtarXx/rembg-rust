@@ -1,0 +1,72 @@
+# Git metadata and CI configuration
+.git/
+.gitignore
+.gitattributes
+.github/
+
+# Rust build artifacts
+target/
+**/*.rs.bk
+**/*.pdb
+**/*.dSYM/
+
+# Local environment files and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Model weights, temporary downloads, and local model directories
+*.onnx
+*.onnx.tmp
+*.part
+*.bin
+.rembg/
+.u2net/
+data/
+
+# Python legacy files and caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.cache/
+dist/
+build/
+*.egg-info/
+poetry.lock
+
+# Test and load-test outputs
+tests/results/
+tests/failures/
+loadtest-reports/
+loadtest-results/
+*.log
+
+# Node dependencies
+node_modules/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Docker files are not needed inside the build context
+Dockerfile
+Dockerfile_nvidia_cuda_cudnn_gpu
+docker-compose.yml
+.dockerignore
+
+# Rust workspace files
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates

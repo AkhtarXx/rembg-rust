@@ -1,0 +1,161 @@
+//! Parsing for CLI/server `extras` JSON and `bgc` color strings.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde_json::{Map, Value};
+
+use crate::error::{RembgError, Result};
+use crate::session::{PredictOptions, SessionOptions};
+
+/// Keys that select or configure a session and therefore belong in its cache key.
+pub const SESSION_EXTRAS: &[&str] = &[
+    "model_path",
+    "sam_model",
+    "sam_quant",
+    "api_key",
+    "model",
+    "timeout",
+    "poll_timeout",
+];
+
+/// Keys that only steer one prediction and must not build a new session.
+pub const PREDICT_EXTRAS: &[&str] = &[
+    "sam_prompt",
+    "cc",
+    "cloth_category",
+    "vitmatte_model",
+    "putalpha",
+];
+
+/// Result of parsing an extras object.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedExtras {
+    pub session: SessionOptions,
+    pub predict: PredictOptions,
+    pub putalpha: bool,
+    /// Raw keys retained for diagnostics/cache keys.
+    pub raw: Map<String, Value>,
+}
+
+fn allowed_keys() -> BTreeSet<&'static str> {
+    SESSION_EXTRAS
+        .iter()
+        .chain(PREDICT_EXTRAS.iter())
+        .copied()
+        .collect()
+}
+
+fn as_string(key: &str, value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| RembgError::Extras(format!("extras.{key} must be a string.")))
+}
+
+fn as_f64(key: &str, value: &Value) -> Result<f64> {
+    value
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| RembgError::Extras(format!("extras.{key} must be a number.")))
+}
+
+fn as_bool(key: &str, value: &Value) -> Result<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| RembgError::Extras(format!("extras.{key} must be a boolean.")))
+}
+
+/// Parse the JSON extras string accepted by the CLI and HTTP API.
+///
+/// `None` or an empty string yields empty options. Malformed JSON, non-object
+/// values, unknown keys and values of the wrong type are rejected with a clear
+/// message before any model is loaded.
+pub fn parse_extras(raw: Option<&str>) -> Result<ParsedExtras> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(ParsedExtras::default());
+    };
+
+    let value: Value =
+        serde_json::from_str(raw).map_err(|_| RembgError::Extras("extras must be valid JSON.".into()))?;
+    let Value::Object(map) = value else {
+        return Err(RembgError::Extras("extras must be a JSON object.".into()));
+    };
+
+    let allowed = allowed_keys();
+    let unknown: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        let mut unknown_sorted = unknown;
+        unknown_sorted.sort_unstable();
+        let allowed_list: Vec<&str> = allowed.into_iter().collect();
+        return Err(RembgError::Extras(format!(
+            "Unsupported extras: {}. Allowed: {}.",
+            unknown_sorted.join(", "),
+            allowed_list.join(", ")
+        )));
+    }
+
+    let mut parsed = ParsedExtras {
+        raw: map.clone(),
+        ..ParsedExtras::default()
+    };
+
+    for (key, value) in &map {
+        match key.as_str() {
+            "model_path" => parsed.session.model_path = Some(PathBuf::from(as_string(key, value)?)),
+            "sam_model" => parsed.session.sam_model = Some(as_string(key, value)?),
+            "sam_quant" => parsed.session.sam_quant = as_bool(key, value)?,
+            "api_key" => parsed.session.api_key = Some(as_string(key, value)?),
+            "model" => parsed.session.model = Some(as_string(key, value)?),
+            "timeout" => parsed.session.timeout = Some(as_f64(key, value)?),
+            "poll_timeout" => parsed.session.poll_timeout = Some(as_f64(key, value)?),
+            "sam_prompt" => {
+                if !value.is_array() {
+                    return Err(RembgError::Extras(
+                        "extras.sam_prompt must be an array.".into(),
+                    ));
+                }
+                parsed.predict.sam_prompt = Some(value.clone());
+            }
+            "cc" => parsed.predict.cc = Some(as_string(key, value)?),
+            "cloth_category" => parsed.predict.cloth_category = Some(as_string(key, value)?),
+            "vitmatte_model" => parsed.predict.vitmatte_model = Some(as_string(key, value)?),
+            "putalpha" => parsed.putalpha = as_bool(key, value)?,
+            _ => unreachable!("unknown keys were rejected above"),
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Parse `r,g,b` or `r,g,b,a` into RGBA. A missing alpha means opaque (255).
+pub fn parse_bgcolor(raw: Option<&str>) -> Result<Option<[u8; 4]>> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    let parts: std::result::Result<Vec<i64>, _> = raw.split(',').map(|p| p.trim().parse::<i64>()).collect();
+    let parts = parts.map_err(|_| {
+        RembgError::InvalidInput(
+            "bgc must be comma separated integers, e.g. 255,255,255,255.".into(),
+        )
+    })?;
+
+    if !(parts.len() == 3 || parts.len() == 4) || parts.iter().any(|&c| !(0..=255).contains(&c)) {
+        return Err(RembgError::InvalidInput(
+            "bgc must have 3 or 4 values between 0 and 255.".into(),
+        ));
+    }
+
+    let alpha = parts.get(3).copied().unwrap_or(255) as u8;
+    Ok(Some([
+        parts[0] as u8,
+        parts[1] as u8,
+        parts[2] as u8,
+        alpha,
+    ]))
+}

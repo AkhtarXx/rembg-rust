@@ -1,0 +1,49 @@
+[package]
+name = "rembg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core image background-removal library (Rust port of rembg)"
+
+[features]
+default = []
+cuda = ["ort/cuda"]
+rocm = ["ort/rocm"]
+directml = ["ort/directml"]
+openvino = ["ort/openvino"]
+
+[dependencies]
+base64.workspace = true
+half.workspace = true
+hex.workspace = true
+image.workspace = true
+indicatif.workspace = true
+md-5.workspace = true
+ort.workspace = true
+parking_lot.workspace = true
+prost = "0.14"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+axum.workspace = true
+temp-env = "0.3"
+tokio.workspace = true
+
+[lints]
+workspace = true

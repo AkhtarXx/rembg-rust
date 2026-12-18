@@ -1,0 +1,804 @@
+//! Model registry, local ONNX sessions and session construction.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use image::imageops::FilterType;
+use image::{DynamicImage, GrayImage, Luma};
+
+use crate::error::{RembgError, Result};
+use crate::onnx::{OrtLoadOptions, OrtModel};
+use crate::session::{BoxSession, Mask, PredictOptions, Session, SessionOptions};
+
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+const HALF_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
+const UNIT_STD: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// All registered model names, in the same order as the Python registry.
+pub const MODEL_NAMES: &[&str] = &[
+    "birefnet-general",
+    "birefnet-general-lite",
+    "birefnet-general-fp16",
+    "birefnet-portrait",
+    "birefnet-dis",
+    "birefnet-hrsod",
+    "birefnet-cod",
+    "birefnet-massive",
+    "birefnet-dynamic",
+    "isnet-anime",
+    "dis_custom",
+    "isnet-general-use",
+    "sam",
+    "silueta",
+    "u2net_cloth_seg",
+    "u2net_custom",
+    "u2net_human_seg",
+    "u2net",
+    "u2netp",
+    "bria-rmbg",
+    "ben3",
+    "ben_custom",
+    "withoutbg",
+    "atlascloud",
+];
+
+pub fn model_names() -> &'static [&'static str] {
+    MODEL_NAMES
+}
+
+pub fn model_requires_credentials(name: &str) -> bool {
+    matches!(name, "withoutbg" | "atlascloud")
+}
+
+pub fn model_has_usage_cost(name: &str) -> bool {
+    matches!(name, "withoutbg" | "atlascloud")
+}
+
+pub fn model_is_local(name: &str) -> bool {
+    MODEL_NAMES.contains(&name) && !model_requires_credentials(name)
+}
+
+pub fn no_credentials_model_names() -> Vec<&'static str> {
+    MODEL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !model_requires_credentials(name))
+        .collect()
+}
+
+pub fn downloadable_model_names() -> Vec<&'static str> {
+    MODEL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| model_is_local(name))
+        .collect()
+}
+
+/// How a raw model output tensor is converted into mask images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    /// Min-max normalization over the output plane. `clip` mirrors the
+    /// Python sessions that explicitly clip before scaling.
+    MinMax { clip: bool },
+    /// Apply a sigmoid to the logits, then min-max normalize.
+    SigmoidMinMax,
+    /// Output is already in `[0, 1]`; clip and scale directly.
+    Clip01,
+    /// Four-class cloth segmentation labels.
+    ClothSeg,
+}
+
+/// Static description of a registered model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelSpec {
+    pub name: &'static str,
+    pub url: Option<&'static str>,
+    pub filename: &'static str,
+    pub checksum: Option<&'static str>,
+    pub input_size: u32,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub output: OutputMode,
+    pub requires_model_path: bool,
+}
+
+static MODEL_SPECS: &[ModelSpec] = &[
+    ModelSpec {
+        name: "birefnet-general",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
+        ),
+        filename: "birefnet-general.onnx",
+        checksum: Some("md5:7a35a0141cbbc80de11d9c9a28f52697"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-general-lite",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
+        ),
+        filename: "birefnet-general-lite.onnx",
+        checksum: Some("md5:4fab47adc4ff364be1713e97b7e66334"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-portrait",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-portrait-epoch_150.onnx",
+        ),
+        filename: "birefnet-portrait.onnx",
+        checksum: Some("md5:c3a64a6abf20250d090cd055f12a3b67"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-dis",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-DIS-epoch_590.onnx",
+        ),
+        filename: "birefnet-dis.onnx",
+        checksum: Some("md5:2d4d44102b446f33a4ebb2e56c051f2b"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-hrsod",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-HRSOD_DHU-epoch_115.onnx",
+        ),
+        filename: "birefnet-hrsod.onnx",
+        checksum: Some("md5:c017ade5de8a50ff0fd74d790d268dda"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-cod",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-COD-epoch_125.onnx",
+        ),
+        filename: "birefnet-cod.onnx",
+        checksum: Some("md5:f6d0d21ca89d287f17e7afe9f5fd3b45"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-massive",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-massive-TR_DIS5K_TR_TEs-epoch_420.onnx",
+        ),
+        filename: "birefnet-massive.onnx",
+        checksum: Some("md5:33e726a2136a3d59eb0fdf613e31e3e9"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "birefnet-dynamic",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet_dynamic-1024x1024.onnx",
+        ),
+        filename: "birefnet-dynamic.onnx",
+        checksum: Some("md5:4f9c4b2d2e16fe1788f98184e7f43d2b"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::SigmoidMinMax,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "isnet-anime",
+        url: Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx"),
+        filename: "isnet-anime.onnx",
+        checksum: Some("md5:6f184e756bb3bd901c8849220a83e38e"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: UNIT_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "dis_custom",
+        url: None,
+        filename: "dis_custom.onnx",
+        checksum: None,
+        input_size: 1024,
+        mean: HALF_MEAN,
+        std: UNIT_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: true,
+    },
+    ModelSpec {
+        name: "isnet-general-use",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
+        ),
+        filename: "isnet-general-use.onnx",
+        checksum: Some("md5:fc16ebd8b0c10d971d3513d564d01e29"),
+        input_size: 1024,
+        mean: HALF_MEAN,
+        std: UNIT_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "silueta",
+        url: Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx"),
+        filename: "silueta.onnx",
+        checksum: Some("md5:55e59e0d8062d2f5d013f4725ee84782"),
+        input_size: 320,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "u2net_cloth_seg",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_cloth_seg.onnx",
+        ),
+        filename: "u2net_cloth_seg.onnx",
+        checksum: Some("md5:2434d1f3cb744e0e49386c906e5a08bb"),
+        input_size: 768,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::ClothSeg,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "u2net_custom",
+        url: None,
+        filename: "u2net_custom.onnx",
+        checksum: None,
+        input_size: 320,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: true,
+    },
+    ModelSpec {
+        name: "u2net_human_seg",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx",
+        ),
+        filename: "u2net_human_seg.onnx",
+        checksum: Some("md5:c09ddc2e0104f800e3e1bb4652583d1f"),
+        input_size: 320,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "u2net",
+        url: Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"),
+        filename: "u2net.onnx",
+        checksum: Some("md5:60024c5c889badc19c04ad937298a77b"),
+        input_size: 320,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: true },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "u2netp",
+        url: Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"),
+        filename: "u2netp.onnx",
+        checksum: Some("md5:8e83ca70e441ab06c318d82300c84806"),
+        input_size: 320,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "bria-rmbg",
+        url: Some(
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/bria-rmbg-2.0.onnx",
+        ),
+        filename: "bria-rmbg.onnx",
+        checksum: Some("sha256:5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "ben3",
+        url: Some("https://github.com/danielgatis/rembg/releases/download/v0.0.0/ben3.onnx"),
+        filename: "ben3.onnx",
+        checksum: Some("sha256:798ff57f5cd8eef08eb8475f663369644ace44af14e2f3f261146e2322379af2"),
+        input_size: 1024,
+        mean: IMAGENET_MEAN,
+        std: IMAGENET_STD,
+        output: OutputMode::Clip01,
+        requires_model_path: false,
+    },
+    ModelSpec {
+        name: "ben_custom",
+        url: None,
+        filename: "ben_custom.onnx",
+        checksum: None,
+        input_size: 1024,
+        mean: HALF_MEAN,
+        std: UNIT_STD,
+        output: OutputMode::MinMax { clip: false },
+        requires_model_path: true,
+    },
+];
+
+/// The float16 variant shares BiRefNet-General's preprocessing and output
+/// handling; only its cached converted file differs.
+static BIREFNET_GENERAL_FP16_SPEC: ModelSpec = ModelSpec {
+    name: "birefnet-general-fp16",
+    url: None,
+    filename: "birefnet-general-fp16.onnx",
+    checksum: None,
+    input_size: 1024,
+    mean: IMAGENET_MEAN,
+    std: IMAGENET_STD,
+    output: OutputMode::SigmoidMinMax,
+    requires_model_path: false,
+};
+
+/// Look up the static spec for a local model.
+///
+/// Returns `None` for remote models, `sam`, `birefnet-general-fp16`, and
+/// unknown names.
+pub fn model_spec(name: &str) -> Option<&'static ModelSpec> {
+    MODEL_SPECS.iter().find(|spec| spec.name == name)
+}
+
+/// Download (or validate) the model files for `model_name`.
+pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<PathBuf> {
+    match model_name {
+        "withoutbg" | "atlascloud" => return Ok(PathBuf::new()),
+        "sam" => return crate::sam::download_models(options).map(|(encoder, _)| encoder),
+        "birefnet-general-fp16" => {
+            let fname = "birefnet-general-fp16.onnx";
+            if let Some(existing) = crate::paths::resolve_existing(model_name, fname) {
+                return Ok(existing);
+            }
+
+            let source = download_model("birefnet-general", options)?;
+            let target_dir = crate::paths::model_dir(model_name);
+            std::fs::create_dir_all(&target_dir)?;
+            let target = target_dir.join(fname);
+            let temp = target.with_extension("onnx.tmp");
+
+            if let Err(error) = crate::onnx_convert::convert_float_to_float16_file(&source, &temp) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+            if let Err(error) = std::fs::rename(&temp, &target) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error.into());
+            }
+            return Ok(target);
+        }
+        _ => {}
+    }
+
+    let spec = model_spec(model_name)
+        .ok_or_else(|| RembgError::UnsupportedModel(model_name.to_string()))?;
+
+    if spec.requires_model_path {
+        let model_path = options
+            .model_path
+            .as_ref()
+            .ok_or(RembgError::ModelPathRequired)?;
+        let path_str = model_path
+            .to_str()
+            .ok_or_else(|| RembgError::InvalidInput("model_path is not valid UTF-8".into()))?;
+        return crate::paths::validate_model_path(path_str);
+    }
+
+    let fname = spec.filename;
+    if let Some(existing) = crate::paths::resolve_existing(model_name, fname) {
+        return Ok(existing);
+    }
+
+    let url = spec
+        .url
+        .ok_or_else(|| RembgError::Other(format!("model '{model_name}' has no download URL")))?;
+    let known_hash = if crate::paths::checksum_disabled() {
+        None
+    } else {
+        spec.checksum
+    };
+    crate::download::retrieve(
+        url,
+        known_hash,
+        fname,
+        &crate::paths::model_dir(model_name),
+        true,
+    )?;
+    Ok(crate::paths::model_dir(model_name).join(fname))
+}
+
+/// Create a new session for `model_name`.
+pub fn new_session(model_name: &str, options: &SessionOptions) -> Result<BoxSession> {
+    match model_name {
+        "withoutbg" => Ok(Arc::new(crate::remote::withoutbg::WithoutBgSession::new(
+            options,
+        )?)),
+        "atlascloud" => Ok(Arc::new(crate::remote::atlascloud::AtlasCloudSession::new(
+            options,
+        )?)),
+        "sam" => Ok(Arc::new(crate::sam::SamSession::new(options)?)),
+        "birefnet-general-fp16" => {
+            let path = download_model(model_name, options)?;
+            let session = OnnxSession::from_model_file(
+                model_name,
+                &BIREFNET_GENERAL_FP16_SPEC,
+                &path,
+                options,
+            )?;
+            Ok(Arc::new(session))
+        }
+        _ => {
+            let spec = model_spec(model_name)
+                .ok_or_else(|| RembgError::UnsupportedModel(model_name.to_string()))?;
+            let path = download_model(model_name, options)?;
+            let session = OnnxSession::from_model_file(model_name, spec, &path, options)?;
+            Ok(Arc::new(session))
+        }
+    }
+}
+
+/// Resize an RGB image to `(width, height)` and normalize it into a
+/// `1 x 3 x height x width` NCHW float tensor.
+///
+/// Matches `BaseSession.normalize`: the image is divided by its own peak pixel
+/// value (`max(peak, 1e-6)`), then `(value - mean) / std` per channel.
+pub fn normalize_image(
+    image: &DynamicImage,
+    mean: [f32; 3],
+    std: [f32; 3],
+    width: u32,
+    height: u32,
+) -> Vec<f32> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    let rgb = image.to_rgb8();
+    let resized = if rgb.dimensions() == (width, height) {
+        rgb
+    } else {
+        image::imageops::resize(&rgb, width, height, FilterType::Lanczos3)
+    };
+
+    let peak = resized
+        .pixels()
+        .flat_map(|pixel| pixel.0)
+        .max()
+        .unwrap_or(0);
+    let denom = f64::from(peak).max(1e-6);
+
+    let mut lookups = [[0.0f32; 256]; 3];
+    for c in 0..3 {
+        let channel_mean = f64::from(mean[c]);
+        let channel_std = f64::from(std[c]);
+        for (value, slot) in lookups[c].iter_mut().enumerate() {
+            let level = value as f64 / denom;
+            *slot = ((level - channel_mean) / channel_std) as f32;
+        }
+    }
+
+    let plane = (width as usize) * (height as usize);
+    let mut tensor = vec![0.0f32; 3 * plane];
+    for (index, pixel) in resized.pixels().enumerate() {
+        for c in 0..3 {
+            tensor[c * plane + index] = lookups[c][pixel.0[c] as usize];
+        }
+    }
+    tensor
+}
+
+/// Convert a raw model output tensor into one or more masks.
+pub fn postprocess_output(
+    mode: OutputMode,
+    output: &[f32],
+    model_size: u32,
+    target_w: u32,
+    target_h: u32,
+    predict: &PredictOptions,
+) -> Result<Vec<Mask>> {
+    if model_size == 0 || target_w == 0 || target_h == 0 {
+        return Err(RembgError::InvalidInput(
+            "model and target dimensions must be non-zero".into(),
+        ));
+    }
+
+    match mode {
+        OutputMode::MinMax { clip: _ } => Ok(vec![minmax_mask(
+            output, model_size, target_w, target_h, false,
+        )?]),
+        OutputMode::SigmoidMinMax => Ok(vec![minmax_mask(
+            output, model_size, target_w, target_h, true,
+        )?]),
+        OutputMode::Clip01 => Ok(vec![clip01_mask(output, model_size, target_w, target_h)?]),
+        OutputMode::ClothSeg => cloth_seg_masks(output, model_size, target_w, target_h, predict),
+    }
+}
+
+fn stable_sigmoid(value: f32) -> f32 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exp = value.exp();
+        exp / (1.0 + exp)
+    }
+}
+
+fn resize_gray(image: &GrayImage, target_w: u32, target_h: u32, filter: FilterType) -> GrayImage {
+    if image.dimensions() == (target_w, target_h) {
+        image.clone()
+    } else {
+        image::imageops::resize(image, target_w, target_h, filter)
+    }
+}
+
+fn minmax_mask(
+    output: &[f32],
+    model_size: u32,
+    target_w: u32,
+    target_h: u32,
+    sigmoid_first: bool,
+) -> Result<Mask> {
+    let size = model_size as usize;
+    let count = size
+        .checked_mul(size)
+        .ok_or_else(|| RembgError::InvalidInput("model size overflow".into()))?;
+    if output.len() < count {
+        return Err(RembgError::InvalidInput(format!(
+            "model output has {} values, expected at least {count}",
+            output.len()
+        )));
+    }
+
+    let values: Vec<f32> = output[..count]
+        .iter()
+        .map(|&value| {
+            if sigmoid_first {
+                stable_sigmoid(value)
+            } else {
+                value
+            }
+        })
+        .collect();
+
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &value in &values {
+        if value < min {
+            min = value;
+        }
+        if value > max {
+            max = value;
+        }
+    }
+
+    let mut pixels = vec![0u8; count];
+    let range = max - min;
+    if range > 1e-12 {
+        for (pixel, &value) in pixels.iter_mut().zip(&values) {
+            let normalized = ((value - min) / range).clamp(0.0, 1.0);
+            *pixel = (normalized * 255.0) as u8;
+        }
+    }
+
+    let labels = GrayImage::from_raw(model_size, model_size, pixels)
+        .ok_or_else(|| RembgError::InvalidInput("invalid mask dimensions".into()))?;
+    Ok(resize_gray(
+        &labels,
+        target_w,
+        target_h,
+        FilterType::Lanczos3,
+    ))
+}
+
+fn clip01_mask(output: &[f32], model_size: u32, target_w: u32, target_h: u32) -> Result<Mask> {
+    let size = model_size as usize;
+    let count = size
+        .checked_mul(size)
+        .ok_or_else(|| RembgError::InvalidInput("model size overflow".into()))?;
+    if output.len() < count {
+        return Err(RembgError::InvalidInput(format!(
+            "model output has {} values, expected at least {count}",
+            output.len()
+        )));
+    }
+
+    let pixels: Vec<u8> = output[..count]
+        .iter()
+        .map(|&value| (value.clamp(0.0, 1.0) * 255.0) as u8)
+        .collect();
+    let mask = GrayImage::from_raw(model_size, model_size, pixels)
+        .ok_or_else(|| RembgError::InvalidInput("invalid mask dimensions".into()))?;
+    Ok(resize_gray(&mask, target_w, target_h, FilterType::Lanczos3))
+}
+
+const CLOTH_UPPER: [u8; 4] = [0, 255, 0, 0];
+const CLOTH_LOWER: [u8; 4] = [0, 0, 255, 0];
+const CLOTH_FULL: [u8; 4] = [0, 0, 0, 255];
+const CLOTH_ATTIRE: [u8; 4] = [0, 255, 255, 255];
+
+fn cloth_seg_masks(
+    output: &[f32],
+    model_size: u32,
+    target_w: u32,
+    target_h: u32,
+    predict: &PredictOptions,
+) -> Result<Vec<Mask>> {
+    if output.is_empty() || output.len() % 4 != 0 {
+        return Err(RembgError::InvalidInput(format!(
+            "cloth segmentation output has {} values, expected 4 channels",
+            output.len()
+        )));
+    }
+
+    let size = model_size as usize;
+    let square_pixels = size
+        .checked_mul(size)
+        .ok_or_else(|| RembgError::InvalidInput("model size overflow".into()))?;
+    let target_pixels = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .ok_or_else(|| RembgError::InvalidInput("target size overflow".into()))?;
+
+    let prefer_target_dims = square_pixels == target_pixels
+        && square_pixels <= 16
+        && model_size != target_w
+        && model_size != target_h;
+
+    let (grid_w, grid_h, pixel_count) = if size > 0
+        && output.len() == 4 * square_pixels
+        && !prefer_target_dims
+    {
+        (model_size, model_size, square_pixels)
+    } else {
+        let pixel_count = output.len() / 4;
+        if pixel_count == target_pixels {
+            (target_w, target_h, pixel_count)
+        } else if size > 0 && pixel_count % size == 0 {
+            let height = pixel_count / size;
+            if height == 0 {
+                return Err(RembgError::InvalidInput(
+                    "cloth segmentation output is empty".into(),
+                ));
+            }
+            (model_size, height as u32, pixel_count)
+        } else {
+            return Err(RembgError::InvalidInput(format!(
+                "cloth segmentation output has {pixel_count} pixels, which does not match model size {model_size}",
+            )));
+        }
+    };
+
+    let mut labels = vec![0u8; pixel_count];
+    for (index, label) in labels.iter_mut().enumerate() {
+        let mut best_class = 0usize;
+        let mut best_value = output[index];
+        for class in 1..4 {
+            let value = output[class * pixel_count + index];
+            if value > best_value {
+                best_value = value;
+                best_class = class;
+            }
+        }
+        *label = best_class as u8;
+    }
+
+    let label_image = GrayImage::from_raw(grid_w, grid_h, labels)
+        .ok_or_else(|| RembgError::InvalidInput("invalid cloth label dimensions".into()))?;
+    let resized = resize_gray(&label_image, target_w, target_h, FilterType::Nearest);
+
+    let category = predict
+        .cc
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or(predict
+            .cloth_category
+            .as_deref()
+            .filter(|value| !value.is_empty()));
+
+    let palettes: Vec<[u8; 4]> = match category {
+        Some("upper") => vec![CLOTH_UPPER],
+        Some("lower") => vec![CLOTH_LOWER],
+        Some("full") => vec![CLOTH_FULL],
+        Some("attire") => vec![CLOTH_ATTIRE],
+        _ => vec![CLOTH_UPPER, CLOTH_LOWER, CLOTH_FULL],
+    };
+
+    let mut masks = Vec::with_capacity(palettes.len());
+    for palette in palettes {
+        let mut mask = GrayImage::new(target_w, target_h);
+        for (x, y, pixel) in resized.enumerate_pixels() {
+            let label = (pixel.0[0] as usize).min(3);
+            mask.put_pixel(x, y, Luma([palette[label]]));
+        }
+        masks.push(mask);
+    }
+    Ok(masks)
+}
+
+fn omp_num_threads() -> Option<usize> {
+    std::env::var("OMP_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+}
+
+/// A local ONNX model session.
+pub struct OnnxSession {
+    name: String,
+    model: OrtModel,
+    spec: &'static ModelSpec,
+}
+
+impl OnnxSession {
+    /// Load `path` as an ONNX model and bind it to `spec`.
+    pub fn from_model_file(
+        name: &str,
+        spec: &'static ModelSpec,
+        path: &Path,
+        options: &SessionOptions,
+    ) -> Result<Self> {
+        let load_options = OrtLoadOptions {
+            threads: options.threads.or_else(omp_num_threads),
+            providers: options.providers.clone(),
+        };
+        let model = OrtModel::load(path, &load_options)?;
+        Ok(Self {
+            name: name.to_string(),
+            model,
+            spec,
+        })
+    }
+}
+
+impl Session for OnnxSession {
+    fn model_name(&self) -> &str {
+        &self.name
+    }
+
+    fn predict(&self, image: &DynamicImage, options: &PredictOptions) -> Result<Vec<Mask>> {
+        let size = self.spec.input_size;
+        let data = normalize_image(image, self.spec.mean, self.spec.std, size, size);
+        let (_shape, output) = self
+            .model
+            .run(vec![1, 3, i64::from(size), i64::from(size)], data)?;
+        postprocess_output(
+            self.spec.output,
+            &output,
+            size,
+            image.width(),
+            image.height(),
+            options,
+        )
+    }
+}

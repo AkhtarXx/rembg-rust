@@ -1,0 +1,94 @@
+# syntax=docker/dockerfile:1
+#
+# NVIDIA CUDA/cuDNN GPU image for rembg.
+#
+# Build:
+#   docker build -t rembg-nvidia-cuda-cudnn-gpu -f Dockerfile_nvidia_cuda_cudnn_gpu .
+#
+# Run (requires the NVIDIA Container Toolkit):
+#   docker run --rm -it --gpus all \
+#     -v "$PWD:/data" -v rembg_models:/data/rembg \
+#     rembg-nvidia-cuda-cudnn-gpu \
+#     i -m birefnet-general /data/input.png /data/output.png
+#
+# `ort` 2.0.0-rc.15 ships ONNX Runtime 1.31 prebuilt binaries built for CUDA 13
+# (`ORT_CUDA_VERSION=13`). If you provide your own ONNX Runtime build via
+# ORT_LIB_PATH/ORT_LIB_LOCATION, override CUDA_VERSION to match it.
+#
+# The build expects `rembg-cli` to expose a `cuda` feature that forwards to
+# `rembg-core/cuda` (which enables `ort/cuda`).
+
+ARG CUDA_VERSION=13.0.1
+
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_TERM_COLOR=always \
+    ORT_CUDA_VERSION=13
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /build
+
+COPY . .
+
+# Use the rustup stable toolchain installed above instead of resolving the
+# repository toolchain file inside the build image.
+RUN rm -f rust-toolchain.toml
+
+RUN cargo build --release -p rembg-cli --features cuda --bin rembg --locked
+
+# Copy ONNX Runtime and provider shared libraries produced by ort's
+# copy-dylibs feature, dereferencing symlinks into the cargo cache.
+RUN mkdir -p /out/lib \
+    && find target/release -maxdepth 1 -name '*onnxruntime*.so*' \
+        -exec cp -Lv {} /out/lib/ \; \
+    && install -m 0755 target/release/rembg /out/rembg
+
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    REMBG_HOME=/data/rembg \
+    LD_LIBRARY_PATH=/usr/local/lib \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# If your workload needs CUDA math libraries that are not in the runtime image,
+# use the matching `-cudnn-devel-ubuntu24.04` image as the runtime base instead.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libgomp1 \
+        libssl3t64 \
+        libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid 10001 rembg \
+    && useradd --system --uid 10001 --gid rembg \
+        --home-dir /data/rembg --shell /usr/sbin/nologin --create-home rembg
+
+COPY --from=builder /out/rembg /usr/local/bin/rembg
+COPY --from=builder /out/lib/ /usr/local/lib/
+RUN ldconfig
+
+WORKDIR /data/rembg
+
+VOLUME ["/data/rembg"]
+EXPOSE 7000
+
+USER rembg
+
+ENTRYPOINT ["rembg"]
+CMD ["s", "--host", "0.0.0.0", "--port", "7000", "--log_level", "info"]

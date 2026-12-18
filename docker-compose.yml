@@ -1,0 +1,48 @@
+---
+# CPU service for the Rust rembg HTTP server.
+#
+#   docker compose up --build
+#
+# Models are stored in the named volume `rembg_models` mounted at /data/rembg.
+# Pre-download a model with:
+#   docker compose run --rm rembg d bria-rmbg
+
+services:
+  rembg:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rembg:local
+    ports:
+      - "7000:7000"
+    volumes:
+      - rembg_models:/data/rembg
+    environment:
+      REMBG_HOME: /data/rembg
+    restart: unless-stopped
+
+  # Optional NVIDIA CUDA/cuDNN GPU service. Uncomment after building or
+  # pulling the GPU image and ensure the NVIDIA Container Toolkit is installed.
+  #
+  # rembg-gpu:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile_nvidia_cuda_cudnn_gpu
+  #   image: rembg-nvidia-cuda-cudnn-gpu:local
+  #   ports:
+  #     - "7000:7000"
+  #   volumes:
+  #     - rembg_models:/data/rembg
+  #   environment:
+  #     REMBG_HOME: /data/rembg
+  #   restart: unless-stopped
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: all
+  #             capabilities: [gpu]
+
+volumes:
+  rembg_models:

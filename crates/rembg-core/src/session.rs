@@ -1,0 +1,133 @@
+//! Session trait and shared option types.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use image::{DynamicImage, GrayImage};
+
+use crate::error::Result;
+
+/// A single-channel 8-bit mask, matching Pillow's `L` mode.
+pub type Mask = GrayImage;
+
+/// Options used to construct a session.
+///
+/// The fields mirror the kwargs accepted by the Python implementation. Unknown
+/// keys are rejected by [`crate::extras::parse_extras`] before they get here.
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    /// Path to a custom ONNX model. Must live under the rembg model directories.
+    pub model_path: Option<PathBuf>,
+    /// Requested execution providers, e.g. `CUDAExecutionProvider`.
+    pub providers: Vec<String>,
+    /// SAM checkpoint name (allowlisted in `sam::SAM_MODELS`).
+    pub sam_model: Option<String>,
+    /// Use the quantized SAM encoder/decoder.
+    pub sam_quant: bool,
+    /// API key for remote sessions. Falls back to the session's environment variable.
+    pub api_key: Option<String>,
+    /// Remote model id (Atlas Cloud).
+    pub model: Option<String>,
+    /// HTTP timeout in seconds for remote sessions.
+    pub timeout: Option<f64>,
+    /// Poll timeout in seconds for Atlas Cloud.
+    pub poll_timeout: Option<f64>,
+    /// Inference threads (falls back to `OMP_NUM_THREADS`).
+    pub threads: Option<usize>,
+}
+
+/// Per-prediction options that do not affect which session is built.
+#[derive(Debug, Clone, Default)]
+pub struct PredictOptions {
+    /// JSON prompt for SAM: an array of point/rectangle marks.
+    pub sam_prompt: Option<serde_json::Value>,
+    /// Cloth category alias used by `u2net_cloth_seg`.
+    pub cc: Option<String>,
+    /// Cloth category used by `u2net_cloth_seg`.
+    pub cloth_category: Option<String>,
+    /// ViTMatte checkpoint variant.
+    pub vitmatte_model: Option<String>,
+}
+
+/// Options controlling background removal and edge handling.
+#[derive(Debug, Clone)]
+pub struct RemoveOptions {
+    pub alpha_matting: bool,
+    pub alpha_matting_foreground_threshold: i32,
+    pub alpha_matting_background_threshold: i32,
+    pub alpha_matting_erode_size: i32,
+    pub only_mask: bool,
+    pub post_process_mask: bool,
+    pub decontaminate: bool,
+    pub vitmatte: bool,
+    pub vitmatte_model: Option<String>,
+    pub bgcolor: Option<[u8; 4]>,
+    pub putalpha: bool,
+    pub predict: PredictOptions,
+}
+
+impl Default for RemoveOptions {
+    fn default() -> Self {
+        Self {
+            alpha_matting: false,
+            alpha_matting_foreground_threshold: 240,
+            alpha_matting_background_threshold: 10,
+            alpha_matting_erode_size: 10,
+            only_mask: false,
+            post_process_mask: false,
+            decontaminate: false,
+            vitmatte: false,
+            vitmatte_model: None,
+            bgcolor: None,
+            putalpha: false,
+            predict: PredictOptions::default(),
+        }
+    }
+}
+
+/// A background-removal model session.
+///
+/// Implementations must be safe to share across request threads. Sessions that
+/// own an ONNX Runtime session use interior mutability because `ort::Session::run`
+/// requires `&mut self`.
+pub trait Session: Send + Sync {
+    /// Registered model name, e.g. `"u2net"` or `"bria-rmbg"`.
+    fn model_name(&self) -> &str;
+
+    /// Predict one or more masks matching the input image dimensions.
+    fn predict(&self, image: &DynamicImage, options: &PredictOptions) -> Result<Vec<Mask>>;
+
+    /// Whether inference runs on this machine (false for cloud APIs).
+    fn is_local(&self) -> bool {
+        true
+    }
+
+    /// Whether constructing the session needs a credential.
+    fn requires_credentials(&self) -> bool {
+        false
+    }
+
+    /// Whether each prediction bills the user.
+    fn has_usage_cost(&self) -> bool {
+        false
+    }
+}
+
+/// Shared handle to a session.
+pub type BoxSession = Arc<dyn Session>;
+
+/// Creates sessions by model name. The server uses this seam for its bounded
+/// session cache and for deterministic tests.
+pub trait SessionFactory: Send + Sync {
+    fn create(&self, model: &str, options: &SessionOptions) -> Result<BoxSession>;
+}
+
+/// Production factory backed by [`crate::new_session`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultSessionFactory;
+
+impl SessionFactory for DefaultSessionFactory {
+    fn create(&self, model: &str, options: &SessionOptions) -> Result<BoxSession> {
+        crate::new_session(model, options)
+    }
+}
