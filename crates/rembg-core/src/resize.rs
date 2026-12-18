@@ -154,10 +154,9 @@ fn horizontal_pass<const C: usize>(
             let (xmin, count) = taps.bounds[xx];
             let k = &taps.kk[xx * ksize..xx * ksize + count];
             let mut sums = [PRECISION_HALF; C];
-            for x in 0..count {
+            for (x, &coeff) in k.iter().enumerate() {
                 let offset = (xmin + x) * C;
                 let pixel = &in_row[offset..offset + C];
-                let coeff = k[x];
                 for c in 0..C {
                     sums[c] += i64::from(pixel[c]) * coeff;
                 }
@@ -190,14 +189,13 @@ fn vertical_pass<const C: usize>(
         for xx in 0..width {
             let mut sums = [PRECISION_HALF; C];
             let column = xx * C;
-            for y in 0..count {
+            for (y, &coeff) in k.iter().enumerate() {
                 let row_index = ymin + y;
                 if row_index >= in_h {
                     break;
                 }
                 let offset = row_index * stride + column;
                 let pixel = &src[offset..offset + C];
-                let coeff = k[y];
                 for c in 0..C {
                     sums[c] += i64::from(pixel[c]) * coeff;
                 }

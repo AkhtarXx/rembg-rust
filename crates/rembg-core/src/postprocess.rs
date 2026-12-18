@@ -24,6 +24,7 @@ fn gray_from_buffer(width: u32, height: u32, buffer: Vec<u8>) -> GrayImage {
 /// layered outputs such as trimaps without allocating intermediate masks.
 /// `SciPy` places the origin of an `n x n` square structure at index `n / 2`,
 /// so an even-sized square spans offsets `-(n / 2)..=n - 1 - (n / 2)`.
+#[allow(clippy::too_many_arguments)]
 fn erode_with_predicate<F>(
     source: &[u8],
     width: usize,

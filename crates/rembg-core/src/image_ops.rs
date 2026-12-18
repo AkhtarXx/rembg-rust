@@ -90,7 +90,7 @@ fn rgb_to_luma8_pillow(r: u8, g: u8, b: u8) -> u8 {
 
 fn rgb_image_to_luma8_pillow(rgb: &RgbImage) -> GrayImage {
     let mut out = GrayImage::new(rgb.width(), rgb.height());
-    for (dst, src) in out.as_mut().iter_mut().zip(rgb.as_raw().chunks_exact(3)) {
+    for (dst, src) in out.as_mut().iter_mut().zip(rgb.as_raw().as_chunks::<3>().0) {
         *dst = rgb_to_luma8_pillow(src[0], src[1], src[2]);
     }
     out
@@ -107,7 +107,7 @@ pub fn to_luma8_pillow(image: &DynamicImage) -> GrayImage {
         DynamicImage::ImageLuma8(gray) => gray.clone(),
         DynamicImage::ImageLumaA8(la) => {
             let mut out = GrayImage::new(la.width(), la.height());
-            for (dst, src) in out.as_mut().iter_mut().zip(la.as_raw().chunks_exact(2)) {
+            for (dst, src) in out.as_mut().iter_mut().zip(la.as_raw().as_chunks::<2>().0) {
                 *dst = src[0];
             }
             out
@@ -115,7 +115,11 @@ pub fn to_luma8_pillow(image: &DynamicImage) -> GrayImage {
         DynamicImage::ImageRgb8(rgb) => rgb_image_to_luma8_pillow(rgb),
         DynamicImage::ImageRgba8(rgba) => {
             let mut out = GrayImage::new(rgba.width(), rgba.height());
-            for (dst, src) in out.as_mut().iter_mut().zip(rgba.as_raw().chunks_exact(4)) {
+            for (dst, src) in out
+                .as_mut()
+                .iter_mut()
+                .zip(rgba.as_raw().as_chunks::<4>().0)
+            {
                 *dst = rgb_to_luma8_pillow(src[0], src[1], src[2]);
             }
             out

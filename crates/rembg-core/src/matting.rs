@@ -475,8 +475,8 @@ fn resize_nearest_rgb(
     let mut dst = vec![[0.0_f32; 3]; dst_width * dst_height];
     let src_xs = nearest_index_map(src_width, dst_width);
     let src_ys = nearest_index_map(src_height, dst_height);
-    for y in 0..dst_height {
-        let src_row = src_ys[y] * src_width;
+    for (y, &src_y) in src_ys.iter().enumerate() {
+        let src_row = src_y * src_width;
         let dst_row = y * dst_width;
         for x in 0..dst_width {
             dst[dst_row + x] = src[src_row + src_xs[x]];
@@ -496,8 +496,8 @@ fn resize_nearest_scalar(
     let mut dst = vec![0.0_f32; dst_width * dst_height];
     let src_xs = nearest_index_map(src_width, dst_width);
     let src_ys = nearest_index_map(src_height, dst_height);
-    for y in 0..dst_height {
-        let src_row = src_ys[y] * src_width;
+    for (y, &src_y) in src_ys.iter().enumerate() {
+        let src_row = src_y * src_width;
         let dst_row = y * dst_width;
         for x in 0..dst_width {
             dst[dst_row + x] = src[src_row + src_xs[x]];
