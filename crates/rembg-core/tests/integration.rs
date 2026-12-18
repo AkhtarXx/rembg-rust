@@ -46,7 +46,10 @@ fn with_home<T>(body: impl FnOnce(&Path) -> T) -> T {
             ("REMBG_HOME", Some(home.as_os_str())),
             ("U2NET_HOME", Some(std::ffi::OsStr::new(""))),
             ("XDG_DATA_HOME", Some(std::ffi::OsStr::new(""))),
-            ("MODEL_CHECKSUM_DISABLED", None),
+            // These tests install tiny synthetic ONNX fixtures (or an
+            // explicitly supplied local model) under pinned model filenames;
+            // skip checksum verification so they never touch the network.
+            ("MODEL_CHECKSUM_DISABLED", Some(std::ffi::OsStr::new("1"))),
         ],
         || body(&home),
     );

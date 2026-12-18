@@ -2458,6 +2458,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
+ "tracing",
  "url",
 ]
 
