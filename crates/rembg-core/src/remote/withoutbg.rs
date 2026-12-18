@@ -10,7 +10,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{RembgError, Result};
-use crate::image_ops::{encode_png, load_image, resize_mask_lanczos, to_gray8};
+use crate::image_ops::{
+    encode_png, load_image_no_orientation, resize_mask_lanczos, to_luma8_pillow,
+};
 use crate::session::{PredictOptions, Session, SessionOptions};
 
 pub const API_URL: &str = "https://api.withoutbg.com/v1.0/alpha-channel";
@@ -130,8 +132,8 @@ impl WithoutBgSession {
 
         let mask_bytes = read_limited(response, MAX_MASK_RESPONSE_BYTES)
             .map_err(|e| RembgError::Remote(format!("withoutbg API request failed: {e}")))?;
-        let mask_image = load_image(&mask_bytes)?;
-        let mask = to_gray8(&mask_image);
+        let mask_image = load_image_no_orientation(&mask_bytes)?;
+        let mask = to_luma8_pillow(&mask_image);
         Ok(resize_mask_lanczos(&mask, image.width(), image.height()))
     }
 }

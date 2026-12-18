@@ -17,6 +17,7 @@ pub mod paths;
 pub mod postprocess;
 pub mod remote;
 pub mod remove;
+pub mod resize;
 pub mod sam;
 pub mod session;
 pub mod vitmatte;
