@@ -1,8 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
+
 use prost::Message;
 use rembg_core::RembgError;
-use rembg_core::onnx_convert::{convert_float_to_float16, convert_float_to_float16_file};
+use rembg_core::onnx_convert::{
+    MAX_MODEL_BYTES, convert_float_to_float16, convert_float_to_float16_file,
+    convert_float_to_float16_with_limit,
+};
 
 #[allow(clippy::all, clippy::pedantic, missing_docs)]
 mod onnx {
@@ -14,8 +19,8 @@ use onnx::tensor_proto::DataType;
 use onnx::tensor_shape_proto::dimension::Value as DimensionValue;
 use onnx::type_proto::Value as TypeValue;
 use onnx::{
-    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
-    TensorShapeProto, TypeProto, ValueInfoProto,
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
+    StringStringEntryProto, TensorProto, TensorShapeProto, TypeProto, ValueInfoProto,
 };
 
 const FLOAT: i32 = DataType::Float as i32;
@@ -590,4 +595,606 @@ fn handles_alias_and_initializer_graph_outputs() {
     assert_eq!(graph.node[0].output, vec!["w"]);
     assert_eq!(cast_to(&graph.node[0]), Some(i64::from(FLOAT)));
     assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+fn assert_graph_type_consistent(graph: &GraphProto) {
+    let mut types: HashMap<String, i32> = HashMap::new();
+    for info in &graph.input {
+        if let Some(elem_type) = elem_type(info) {
+            types.insert(info.name.clone(), elem_type);
+        }
+    }
+    for initializer in &graph.initializer {
+        types.insert(initializer.name.clone(), initializer.data_type);
+    }
+    for sparse in &graph.sparse_initializer {
+        if let Some(values) = &sparse.values {
+            types.insert(values.name.clone(), values.data_type);
+        }
+    }
+
+    for node in &graph.node {
+        for (input_idx, input) in node.input.iter().enumerate() {
+            if input.is_empty() {
+                continue;
+            }
+            let input_type = *types.get(input).unwrap_or_else(|| {
+                panic!("node '{}' input '{input}' has no known type", node.name)
+            });
+            if node.op_type == "Resize" && input_idx == 2 {
+                assert_eq!(
+                    input_type, FLOAT,
+                    "Resize scales input '{input}' must stay FLOAT"
+                );
+            }
+        }
+
+        match node.op_type.as_str() {
+            "Cast" => {
+                let to = cast_to(node).expect("Cast node has to attribute") as i32;
+                types.insert(node.output[0].clone(), to);
+            }
+            "Constant" => {
+                let tensor = node
+                    .attribute
+                    .iter()
+                    .find(|attr| attr.name == "value")
+                    .and_then(|attr| attr.t.as_ref())
+                    .expect("Constant value tensor");
+                types.insert(node.output[0].clone(), tensor.data_type);
+            }
+            "TopK" => {
+                let input_type = *types.get(&node.input[0]).expect("TopK input type");
+                types.insert(node.output[0].clone(), input_type);
+                types.insert(node.output[1].clone(), DataType::Int64 as i32);
+            }
+            "Resize" | "Relu" | "Abs" | "Identity" | "Conv" | "Add" | "Sub" => {
+                let input_type = *types.get(&node.input[0]).expect("node input type");
+                for output in &node.output {
+                    if !output.is_empty() {
+                        types.insert(output.clone(), input_type);
+                    }
+                }
+            }
+            other => {
+                let input_type = node
+                    .input
+                    .iter()
+                    .filter(|name| !name.is_empty())
+                    .find_map(|name| types.get(name).copied());
+                if let Some(input_type) = input_type {
+                    for output in &node.output {
+                        if !output.is_empty() {
+                            types.entry(output.clone()).or_insert(input_type);
+                        }
+                    }
+                } else {
+                    panic!("unhandled op type {other}");
+                }
+            }
+        }
+    }
+
+    for info in &graph.value_info {
+        if let Some(expected) = types.get(&info.name) {
+            assert_eq!(
+                elem_type(info),
+                Some(*expected),
+                "value_info '{}' has inconsistent type",
+                info.name
+            );
+        }
+    }
+    for output in &graph.output {
+        let expected = types
+            .get(&output.name)
+            .unwrap_or_else(|| panic!("graph output '{}' has no known type", output.name));
+        assert_eq!(
+            elem_type(output),
+            Some(*expected),
+            "graph output '{}' has inconsistent type",
+            output.name
+        );
+    }
+}
+
+fn resize_model_with_scales_initializer() -> (ModelProto, Vec<f32>) {
+    let scales = vec![1.0_f32, 1.0, 2.0, 2.0];
+    let graph = GraphProto {
+        name: "resize_initializer".to_owned(),
+        node: vec![NodeProto {
+            op_type: "Resize".to_owned(),
+            name: "resize0".to_owned(),
+            input: vec!["x".to_owned(), String::new(), "scales".to_owned()],
+            output: vec!["y".to_owned()],
+            ..Default::default()
+        }],
+        initializer: vec![TensorProto {
+            name: "scales".to_owned(),
+            dims: vec![4],
+            data_type: FLOAT,
+            raw_data: f32_bytes(&scales),
+            ..Default::default()
+        }],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 3, 4, 4])],
+        output: vec![make_tensor_value_info("y", FLOAT, &[1, 3, 8, 8])],
+        value_info: vec![make_tensor_value_info("scales", FLOAT, &[4])],
+        ..Default::default()
+    };
+    (make_model(graph), scales)
+}
+
+fn resize_model_with_scales_constant() -> (ModelProto, Vec<f32>) {
+    let scales = vec![1.0_f32, 1.0, 2.0, 2.0];
+    let graph = GraphProto {
+        name: "resize_constant".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Constant".to_owned(),
+                name: "const_scales".to_owned(),
+                output: vec!["scales_c".to_owned()],
+                attribute: vec![AttributeProto {
+                    name: "value".to_owned(),
+                    r#type: AttributeType::Tensor as i32,
+                    t: Some(TensorProto {
+                        name: "scales_val".to_owned(),
+                        dims: vec![4],
+                        data_type: FLOAT,
+                        raw_data: f32_bytes(&scales),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Resize".to_owned(),
+                name: "resize0".to_owned(),
+                input: vec!["x".to_owned(), String::new(), "scales_c".to_owned()],
+                output: vec!["y".to_owned()],
+                ..Default::default()
+            },
+        ],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 3, 4, 4])],
+        output: vec![make_tensor_value_info("y", FLOAT, &[1, 3, 8, 8])],
+        value_info: vec![make_tensor_value_info("scales_c", FLOAT, &[4])],
+        ..Default::default()
+    };
+    (make_model(graph), scales)
+}
+
+#[test]
+fn resize_scales_initializer_stays_float32() {
+    let (model, scales) = resize_model_with_scales_initializer();
+    let output = convert_float_to_float16(&model.encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+    assert_eq!(graph.node.len(), 3);
+
+    let scales_init = &graph.initializer[0];
+    assert_eq!(scales_init.name, "scales");
+    assert_eq!(scales_init.data_type, FLOAT);
+    assert_eq!(scales_init.raw_data, f32_bytes(&scales));
+
+    let input_cast = &graph.node[0];
+    assert_eq!(input_cast.op_type, "Cast");
+    assert_eq!(input_cast.input, vec!["x"]);
+    assert_eq!(input_cast.output, vec!["x__fp16"]);
+    assert_eq!(cast_to(input_cast), Some(i64::from(FLOAT16)));
+
+    let resize = &graph.node[1];
+    assert_eq!(resize.op_type, "Resize");
+    assert_eq!(resize.input, vec!["x__fp16", "", "scales"]);
+    assert_eq!(resize.output, vec!["y__fp16"]);
+
+    let output_cast = &graph.node[2];
+    assert_eq!(output_cast.op_type, "Cast");
+    assert_eq!(output_cast.input, vec!["y__fp16"]);
+    assert_eq!(output_cast.output, vec!["y"]);
+    assert_eq!(cast_to(output_cast), Some(i64::from(FLOAT)));
+
+    let scales_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "scales")
+        .expect("scales value_info");
+    assert_eq!(elem_type(scales_info), Some(FLOAT));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+#[test]
+fn resize_constant_scales_stays_float32() {
+    let (model, scales) = resize_model_with_scales_constant();
+    let output = convert_float_to_float16(&model.encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+    assert_eq!(graph.node.len(), 4);
+
+    let constant = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Constant")
+        .expect("constant node");
+    let tensor = constant.attribute[0].t.as_ref().expect("constant tensor");
+    assert_eq!(tensor.data_type, FLOAT);
+    assert_eq!(tensor.raw_data, f32_bytes(&scales));
+
+    let resize = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Resize")
+        .expect("resize node");
+    assert_eq!(resize.input, vec!["x__fp16", "", "scales_c"]);
+    assert_eq!(resize.output, vec!["y__fp16"]);
+
+    // No Cast is inserted around the already-float32 Constant scales.
+    assert_eq!(
+        graph
+            .node
+            .iter()
+            .filter(|node| node.op_type == "Cast")
+            .count(),
+        2
+    );
+    let scales_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "scales_c")
+        .expect("scales value_info");
+    assert_eq!(elem_type(scales_info), Some(FLOAT));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+#[test]
+fn resize_scales_from_fp16_producer_gets_cast_to_float32() {
+    let scales = vec![1.0_f32, 1.0, 2.0, 2.0];
+    let graph = GraphProto {
+        name: "resize_producer".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Constant".to_owned(),
+                name: "const_scales".to_owned(),
+                output: vec!["base_scales".to_owned()],
+                attribute: vec![AttributeProto {
+                    name: "value".to_owned(),
+                    r#type: AttributeType::Tensor as i32,
+                    t: Some(TensorProto {
+                        name: "scales_val".to_owned(),
+                        dims: vec![4],
+                        data_type: FLOAT,
+                        raw_data: f32_bytes(&scales),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Identity".to_owned(),
+                name: "identity0".to_owned(),
+                input: vec!["base_scales".to_owned()],
+                output: vec!["scales".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Resize".to_owned(),
+                name: "resize0".to_owned(),
+                input: vec!["x".to_owned(), String::new(), "scales".to_owned()],
+                output: vec!["y".to_owned()],
+                ..Default::default()
+            },
+        ],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 3, 4, 4])],
+        output: vec![make_tensor_value_info("y", FLOAT, &[1, 3, 8, 8])],
+        value_info: vec![make_tensor_value_info("scales", FLOAT, &[4])],
+        ..Default::default()
+    };
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+
+    let resize = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Resize")
+        .expect("resize node");
+    assert_eq!(resize.input[0], "x__fp16");
+    assert_ne!(resize.input[2], "scales");
+    let scales_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![resize.input[2].clone()])
+        .expect("cast feeding Resize scales");
+    assert_eq!(scales_cast.op_type, "Cast");
+    assert_eq!(scales_cast.input, vec!["scales"]);
+    assert_eq!(cast_to(scales_cast), Some(i64::from(FLOAT)));
+
+    let identity = graph
+        .node
+        .iter()
+        .find(|node| node.name == "identity0")
+        .expect("identity node");
+    assert_eq!(identity.output, vec!["scales"]);
+    let scales_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "scales")
+        .expect("scales value_info");
+    assert_eq!(elem_type(scales_info), Some(FLOAT16));
+}
+
+fn blocked_topk_model() -> ModelProto {
+    let graph = GraphProto {
+        name: "blocked_topk".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Relu".to_owned(),
+                name: "relu0".to_owned(),
+                input: vec!["x".to_owned()],
+                output: vec!["h".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "TopK".to_owned(),
+                name: "topk0".to_owned(),
+                input: vec!["h".to_owned(), "k".to_owned()],
+                output: vec!["v".to_owned(), "idx".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Abs".to_owned(),
+                name: "abs0".to_owned(),
+                input: vec!["v".to_owned()],
+                output: vec!["a".to_owned()],
+                ..Default::default()
+            },
+        ],
+        initializer: vec![TensorProto {
+            name: "k".to_owned(),
+            dims: vec![1],
+            data_type: DataType::Int64 as i32,
+            raw_data: 2_i64.to_le_bytes().to_vec(),
+            ..Default::default()
+        }],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 4])],
+        output: vec![make_tensor_value_info("a", FLOAT, &[1, 2])],
+        value_info: vec![
+            make_tensor_value_info("h", FLOAT, &[1, 4]),
+            make_tensor_value_info("v", FLOAT, &[1, 2]),
+            make_tensor_value_info("idx", DataType::Int64 as i32, &[1, 2]),
+        ],
+        ..Default::default()
+    };
+    make_model(graph)
+}
+
+#[test]
+fn blocked_op_stays_float32_and_casts_around_it() {
+    let model = blocked_topk_model();
+    let output = convert_float_to_float16(&model.encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+    assert_eq!(graph.node.len(), 7);
+
+    let k = &graph.initializer[0];
+    assert_eq!(k.data_type, DataType::Int64 as i32);
+    assert_eq!(k.raw_data, 2_i64.to_le_bytes().to_vec());
+
+    let topk = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "TopK")
+        .expect("TopK node");
+    assert_eq!(topk.input[1], "k");
+    assert_eq!(topk.output, vec!["v", "idx"]);
+
+    let input_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![topk.input[0].clone()])
+        .expect("cast feeding TopK data input");
+    assert_eq!(input_cast.op_type, "Cast");
+    assert_eq!(input_cast.input, vec!["h"]);
+    assert_eq!(cast_to(input_cast), Some(i64::from(FLOAT)));
+
+    let relu = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Relu")
+        .expect("relu node");
+    assert_eq!(relu.input, vec!["x__fp16"]);
+    assert_eq!(relu.output, vec!["h"]);
+
+    let abs = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Abs")
+        .expect("abs node");
+    let output_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![abs.input[0].clone()])
+        .expect("cast consuming TopK value output");
+    assert_eq!(output_cast.op_type, "Cast");
+    assert_eq!(output_cast.input, vec!["v"]);
+    assert_eq!(cast_to(output_cast), Some(i64::from(FLOAT16)));
+    assert_eq!(abs.output, vec!["a__fp16"]);
+
+    let h_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "h")
+        .expect("h value_info");
+    assert_eq!(elem_type(h_info), Some(FLOAT16));
+    let v_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "v")
+        .expect("v value_info");
+    assert_eq!(elem_type(v_info), Some(FLOAT));
+    let idx_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "idx")
+        .expect("idx value_info");
+    assert_eq!(elem_type(idx_info), Some(DataType::Int64 as i32));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+#[test]
+fn blocked_graph_output_stays_float32_without_boundary_cast() {
+    let graph = GraphProto {
+        name: "blocked_output".to_owned(),
+        node: vec![NodeProto {
+            op_type: "TopK".to_owned(),
+            name: "topk0".to_owned(),
+            input: vec!["x".to_owned(), "k".to_owned()],
+            output: vec!["values".to_owned(), "indices".to_owned()],
+            ..Default::default()
+        }],
+        initializer: vec![TensorProto {
+            name: "k".to_owned(),
+            dims: vec![1],
+            data_type: DataType::Int64 as i32,
+            raw_data: 1_i64.to_le_bytes().to_vec(),
+            ..Default::default()
+        }],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 4])],
+        output: vec![
+            make_tensor_value_info("values", FLOAT, &[1, 1]),
+            make_tensor_value_info("indices", DataType::Int64 as i32, &[1, 1]),
+        ],
+        ..Default::default()
+    };
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+    assert_eq!(graph.node.len(), 2);
+    let topk = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "TopK")
+        .expect("TopK node");
+    assert_eq!(topk.input, vec!["x", "k"]);
+    assert_eq!(topk.output, vec!["values", "indices"]);
+    assert_eq!(graph.output[0].name, "values");
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+    assert_eq!(graph.output[1].name, "indices");
+    assert_eq!(elem_type(&graph.output[1]), Some(DataType::Int64 as i32));
+}
+
+#[test]
+fn rejects_external_data_for_all_tensor_dtypes_and_locations() {
+    let external = vec![StringStringEntryProto {
+        key: "location".to_owned(),
+        value: "weights.bin".to_owned(),
+    }];
+
+    let int64_init_graph = GraphProto {
+        name: "external_int64_init".to_owned(),
+        initializer: vec![TensorProto {
+            name: "ids".to_owned(),
+            dims: vec![1],
+            data_type: DataType::Int64 as i32,
+            external_data: external.clone(),
+            ..Default::default()
+        }],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1])],
+        output: vec![make_tensor_value_info("x", FLOAT, &[1])],
+        ..Default::default()
+    };
+    let err = convert_float_to_float16(&make_model(int64_init_graph).encode_to_vec())
+        .expect_err("external INT64 initializer must be rejected");
+    assert!(matches!(err, RembgError::InvalidInput(_)));
+    assert!(err.to_string().contains("external"));
+
+    let uint8_constant_graph = GraphProto {
+        name: "external_uint8_constant".to_owned(),
+        node: vec![NodeProto {
+            op_type: "Constant".to_owned(),
+            output: vec!["c".to_owned()],
+            attribute: vec![AttributeProto {
+                name: "value".to_owned(),
+                r#type: AttributeType::Tensor as i32,
+                t: Some(TensorProto {
+                    name: "c_val".to_owned(),
+                    dims: vec![1],
+                    data_type: DataType::Uint8 as i32,
+                    external_data: external.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        output: vec![make_tensor_value_info("c", DataType::Uint8 as i32, &[1])],
+        ..Default::default()
+    };
+    let err = convert_float_to_float16(&make_model(uint8_constant_graph).encode_to_vec())
+        .expect_err("external UINT8 Constant tensor must be rejected");
+    assert!(matches!(err, RembgError::InvalidInput(_)));
+    assert!(err.to_string().contains("external"));
+
+    let sparse_indices_graph = GraphProto {
+        name: "external_sparse_indices".to_owned(),
+        sparse_initializer: vec![SparseTensorProto {
+            values: Some(TensorProto {
+                name: "sparse_w".to_owned(),
+                dims: vec![1],
+                data_type: DataType::Int64 as i32,
+                raw_data: 1_i64.to_le_bytes().to_vec(),
+                ..Default::default()
+            }),
+            indices: Some(TensorProto {
+                name: "sparse_idx".to_owned(),
+                dims: vec![1],
+                data_type: DataType::Int64 as i32,
+                external_data: external,
+                ..Default::default()
+            }),
+            dims: vec![1],
+        }],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1])],
+        output: vec![make_tensor_value_info("x", FLOAT, &[1])],
+        ..Default::default()
+    };
+    let err = convert_float_to_float16(&make_model(sparse_indices_graph).encode_to_vec())
+        .expect_err("external sparse indices tensor must be rejected");
+    assert!(matches!(err, RembgError::InvalidInput(_)));
+    assert!(err.to_string().contains("external"));
+}
+
+#[test]
+fn rejects_oversized_input_with_configurable_limit() {
+    assert!(MAX_MODEL_BYTES >= 1024 * 1024 * 1024);
+    let (model, _) = tiny_conv_model();
+    let bytes = model.encode_to_vec();
+
+    let err = convert_float_to_float16_with_limit(&bytes, bytes.len() - 1)
+        .expect_err("input larger than limit must be rejected");
+    assert!(matches!(err, RembgError::InvalidInput(_)));
+    assert!(err.to_string().contains("maximum supported size"));
+
+    let converted =
+        convert_float_to_float16_with_limit(&bytes, bytes.len()).expect("exact limit succeeds");
+    let decoded = ModelProto::decode(converted.as_slice()).expect("valid converted model");
+    assert_eq!(
+        decoded.graph.expect("graph").initializer[0].data_type,
+        FLOAT16
+    );
 }
