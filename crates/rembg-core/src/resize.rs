@@ -8,6 +8,12 @@
 //! bytes as Python `rembg`.
 
 use image::{GrayImage, RgbImage};
+use rayon::prelude::*;
+
+/// Resize both source and destination must have at least this many pixels
+/// before rows are parallelized; smaller images (including the tiny-model load
+/// test) stay sequential to avoid Rayon scheduling overhead.
+const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
 
 /// Fixed-point fractional bits used by Pillow's 8-bit resampler.
 const PRECISION_BITS: u32 = 22;
@@ -135,6 +141,27 @@ fn clip8(acc: i64) -> u8 {
     }
 }
 
+#[inline]
+fn horizontal_row<const C: usize>(in_row: &[u8], out_row: &mut [u8], out_w: usize, taps: &Taps) {
+    let ksize = taps.ksize;
+    for xx in 0..out_w {
+        let (xmin, count) = taps.bounds[xx];
+        let k = &taps.kk[xx * ksize..xx * ksize + count];
+        let mut sums = [PRECISION_HALF; C];
+        for (x, &coeff) in k.iter().enumerate() {
+            let offset = (xmin + x) * C;
+            let pixel = &in_row[offset..offset + C];
+            for c in 0..C {
+                sums[c] += i64::from(pixel[c]) * coeff;
+            }
+        }
+        let out_offset = xx * C;
+        for c in 0..C {
+            out_row[out_offset + c] = clip8(sums[c]);
+        }
+    }
+}
+
 fn horizontal_pass<const C: usize>(
     src: &[u8],
     in_w: usize,
@@ -145,29 +172,60 @@ fn horizontal_pass<const C: usize>(
 ) -> Vec<u8> {
     let mut out = vec![0u8; row_count * out_w * C];
     let stride = in_w * C;
-    let ksize = taps.ksize;
-    for yy in 0..row_count {
-        let row_index = row_start + yy;
-        let in_row = &src[row_index * stride..(row_index + 1) * stride];
-        let out_row = &mut out[yy * out_w * C..(yy + 1) * out_w * C];
-        for xx in 0..out_w {
-            let (xmin, count) = taps.bounds[xx];
-            let k = &taps.kk[xx * ksize..xx * ksize + count];
-            let mut sums = [PRECISION_HALF; C];
-            for (x, &coeff) in k.iter().enumerate() {
-                let offset = (xmin + x) * C;
-                let pixel = &in_row[offset..offset + C];
-                for c in 0..C {
-                    sums[c] += i64::from(pixel[c]) * coeff;
-                }
-            }
-            let out_offset = xx * C;
-            for c in 0..C {
-                out_row[out_offset + c] = clip8(sums[c]);
-            }
+    let parallel = in_w * row_count >= PARALLEL_PIXEL_THRESHOLD
+        && out_w * row_count >= PARALLEL_PIXEL_THRESHOLD;
+    if parallel {
+        out.par_chunks_mut(out_w * C)
+            .enumerate()
+            .for_each(|(yy, out_row)| {
+                let row_index = row_start + yy;
+                let in_row = &src[row_index * stride..(row_index + 1) * stride];
+                horizontal_row::<C>(in_row, out_row, out_w, taps);
+            });
+    } else {
+        for yy in 0..row_count {
+            let row_index = row_start + yy;
+            let in_row = &src[row_index * stride..(row_index + 1) * stride];
+            let out_row = &mut out[yy * out_w * C..(yy + 1) * out_w * C];
+            horizontal_row::<C>(in_row, out_row, out_w, taps);
         }
     }
     out
+}
+
+#[inline]
+fn vertical_row<const C: usize>(
+    src: &[u8],
+    width: usize,
+    in_h: usize,
+    yy: usize,
+    taps: &Taps,
+    y_offset: usize,
+    out_row: &mut [u8],
+) {
+    let stride = width * C;
+    let ksize = taps.ksize;
+    let (ymin, count) = taps.bounds[yy];
+    let ymin = ymin.saturating_sub(y_offset);
+    let k = &taps.kk[yy * ksize..yy * ksize + count];
+    for xx in 0..width {
+        let mut sums = [PRECISION_HALF; C];
+        let column = xx * C;
+        for (y, &coeff) in k.iter().enumerate() {
+            let row_index = ymin + y;
+            if row_index >= in_h {
+                break;
+            }
+            let offset = row_index * stride + column;
+            let pixel = &src[offset..offset + C];
+            for c in 0..C {
+                sums[c] += i64::from(pixel[c]) * coeff;
+            }
+        }
+        for c in 0..C {
+            out_row[column + c] = clip8(sums[c]);
+        }
+    }
 }
 
 fn vertical_pass<const C: usize>(
@@ -180,29 +238,18 @@ fn vertical_pass<const C: usize>(
 ) -> Vec<u8> {
     let stride = width * C;
     let mut out = vec![0u8; out_h * stride];
-    let ksize = taps.ksize;
-    for yy in 0..out_h {
-        let (ymin, count) = taps.bounds[yy];
-        let ymin = ymin.saturating_sub(y_offset);
-        let k = &taps.kk[yy * ksize..yy * ksize + count];
-        let out_row = &mut out[yy * stride..(yy + 1) * stride];
-        for xx in 0..width {
-            let mut sums = [PRECISION_HALF; C];
-            let column = xx * C;
-            for (y, &coeff) in k.iter().enumerate() {
-                let row_index = ymin + y;
-                if row_index >= in_h {
-                    break;
-                }
-                let offset = row_index * stride + column;
-                let pixel = &src[offset..offset + C];
-                for c in 0..C {
-                    sums[c] += i64::from(pixel[c]) * coeff;
-                }
-            }
-            for c in 0..C {
-                out_row[column + c] = clip8(sums[c]);
-            }
+    let parallel =
+        width * in_h >= PARALLEL_PIXEL_THRESHOLD && width * out_h >= PARALLEL_PIXEL_THRESHOLD;
+    if parallel {
+        out.par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(yy, out_row)| {
+                vertical_row::<C>(src, width, in_h, yy, taps, y_offset, out_row);
+            });
+    } else {
+        for yy in 0..out_h {
+            let out_row = &mut out[yy * stride..(yy + 1) * stride];
+            vertical_row::<C>(src, width, in_h, yy, taps, y_offset, out_row);
         }
     }
     out

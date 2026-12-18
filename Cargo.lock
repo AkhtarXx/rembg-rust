@@ -2413,6 +2413,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protoc-bin-vendored",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",
