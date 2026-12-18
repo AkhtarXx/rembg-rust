@@ -19,7 +19,6 @@ pub fn remove_image(
     if image.width() == 0 || image.height() == 0 {
         return Err(RembgError::InvalidInput("image has zero size".into()));
     }
-    let original = image.clone();
     let model_img = image_ops::prepare_model_image(image);
     let masks = session.predict(&model_img, &options.predict)?;
 
@@ -91,7 +90,7 @@ pub fn remove_image(
     }
 
     let mut cutout = if cutouts.is_empty() {
-        original
+        image.clone()
     } else {
         image_ops::concat_v_multi(cutouts)
     };
@@ -99,8 +98,17 @@ pub fn remove_image(
     if let Some(color) = options.bgcolor
         && !options.only_mask
     {
-        let rgba = cutout.to_rgba8();
-        cutout = DynamicImage::ImageRgba8(cutout::apply_background_color(&rgba, color));
+        cutout = match cutout {
+            DynamicImage::ImageRgba8(mut rgba) => {
+                cutout::apply_background_color_in_place(&mut rgba, color);
+                DynamicImage::ImageRgba8(rgba)
+            }
+            other => {
+                let mut rgba = other.to_rgba8();
+                cutout::apply_background_color_in_place(&mut rgba, color);
+                DynamicImage::ImageRgba8(rgba)
+            }
+        };
     }
 
     Ok(cutout)
