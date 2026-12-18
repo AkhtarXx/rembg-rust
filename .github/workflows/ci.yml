@@ -91,6 +91,28 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
+  parity:
+    name: Real-model accuracy parity (u2netp)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Download u2netp checkpoint
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/u2netp.onnx" \
+            https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx
+          echo "8e83ca70e441ab06c318d82300c84806  $RUNNER_TEMP/u2netp.onnx" | md5sum -c -
+      - name: Run real-model golden parity tests
+        env:
+          REMBG_U2NETP_PATH: ${{ runner.temp }}/u2netp.onnx
+        run: cargo test --locked -p rembg-core --test integration real_u2netp -- --nocapture
+
   build:
     name: Release build
     runs-on: ubuntu-latest

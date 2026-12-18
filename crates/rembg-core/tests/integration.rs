@@ -252,6 +252,67 @@ fn real_u2netp_matches_python_reference_statistics() {
 }
 
 #[test]
+fn real_u2netp_matches_python_golden_masks() {
+    // Opt-in test: set REMBG_U2NETP_PATH to a downloaded u2netp.onnx.
+    let Ok(model_path) = std::env::var("REMBG_U2NETP_PATH") else {
+        return;
+    };
+    with_home(|home| {
+        let target = home.join("models").join("u2netp").join("u2netp.onnx");
+        copy_fixture(Path::new(&model_path), &target);
+        let session = new_session("u2netp", &SessionOptions::default()).expect("load u2netp");
+        for name in ["anime-girl-1", "car-1", "cloth-1", "plants-1"] {
+            let input = std::fs::read(fixture(&format!("{name}.jpg"))).expect("read fixture");
+            let output = remove_bytes(&input, session.as_ref(), &RemoveOptions::default())
+                .expect("remove with real u2netp");
+            let decoded = image::load_from_memory(&output).expect("decode output");
+            let actual = decoded.to_rgba8();
+            let golden = image::open(fixture(&format!("u2netp-golden/{name}-alpha.png")))
+                .expect("open golden alpha")
+                .to_luma8();
+            assert_eq!(
+                actual.dimensions(),
+                golden.dimensions(),
+                "{name}: dimensions"
+            );
+            let mut intersection = 0_u64;
+            let mut union = 0_u64;
+            let mut diff_sum = 0_u64;
+            let mut max_diff = 0_u8;
+            for (&golden_alpha, pixel) in golden.as_raw().iter().zip(actual.pixels()) {
+                let alpha = pixel[3];
+                let g_fg = golden_alpha >= 128;
+                let a_fg = alpha >= 128;
+                if g_fg && a_fg {
+                    intersection += 1;
+                }
+                if g_fg || a_fg {
+                    union += 1;
+                }
+                let diff = golden_alpha.abs_diff(alpha);
+                diff_sum += u64::from(diff);
+                max_diff = max_diff.max(diff);
+            }
+            let pixels = u64::try_from(actual.pixels().len()).expect("pixel count");
+            let iou = intersection as f64 / union.max(1) as f64;
+            let mae = diff_sum as f64 / pixels as f64;
+            assert!(
+                iou >= 0.9995,
+                "{name}: mask IoU {iou:.6} below 0.9995 (Python golden)"
+            );
+            assert!(
+                mae <= 0.1,
+                "{name}: alpha MAE {mae:.4}/255 above 0.1 (Python golden)"
+            );
+            assert!(
+                max_diff <= 2,
+                "{name}: alpha max diff {max_diff} above 2 (Python golden)"
+            );
+        }
+    });
+}
+
+#[test]
 fn custom_model_path_requires_argument_and_must_be_inside_home() {
     with_home(|home| {
         let missing = download_model("u2net_custom", &SessionOptions::default());
