@@ -79,12 +79,37 @@ fn huge_rle_tga_is_rejected_before_allocation() {
         "huge TGA rejection took {elapsed:?}"
     );
 
-    // 10000 x 10000 RGBA is under 512 MiB (400 MB) but exceeds 64M pixels.
+    // 10000 x 10000 RGBA is under 512 MiB (400 MB) but exceeds 16M pixels.
     let error = load_image(&tiny_rle_tga(10_000, 10_000)).expect_err("pixel cap TGA must fail");
     match error {
         RembgError::InvalidInput(message) => {
             assert!(
                 message.contains("pixels") && message.contains("exceeding"),
+                "unexpected error: {message}"
+            );
+            assert!(message.contains("16000000"), "unexpected error: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    // 8000 x 8000 (64M pixels) is rejected by the lowered 16M pixel cap.
+    let error = load_image(&tiny_rle_tga(8_000, 8_000)).expect_err("8000x8000 TGA must fail");
+    match error {
+        RembgError::InvalidInput(message) => {
+            assert!(
+                message.contains("64000000") && message.contains("16000000"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    // 4000 x 4001 (16,004,000 pixels) is one row past the exact 16M boundary.
+    let error = load_image(&tiny_rle_tga(4_000, 4_001)).expect_err("boundary TGA must fail");
+    match error {
+        RembgError::InvalidInput(message) => {
+            assert!(
+                message.contains("16004000") && message.contains("16000000"),
                 "unexpected error: {message}"
             );
         }

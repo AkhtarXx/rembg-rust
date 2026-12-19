@@ -789,3 +789,27 @@ fn remove_to_png_matches_remove_image() {
 
     assert_eq!(decoded.to_rgba8(), expected.to_rgba8());
 }
+
+#[test]
+fn oversized_foreground_and_matting_requests_fail_cleanly_without_fallback_bypass() {
+    // 4000x3001 = 12,004,000 pixels is just over the 12M matting/foreground
+    // budget. Both the direct decontaminate path and the alpha-matting
+    // fallback path must return a clear budget error instead of allocating
+    // full-frame f32/f64 working buffers.
+    let (width, height) = (4000u32, 3001u32);
+    let image = DynamicImage::ImageRgb8(RgbImage::new(width, height));
+    let session = FixedMaskSession {
+        mask: GrayImage::new(width, height),
+    };
+
+    for (alpha_matting, decontaminate) in [(true, false), (false, true)] {
+        let mut options = RemoveOptions::default();
+        options.alpha_matting = alpha_matting;
+        options.decontaminate = decontaminate;
+        let error = remove_image(&image, &session, &options).expect_err("budget rejection");
+        assert!(matches!(error, RembgError::Matting(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("too large"), "{message}");
+        assert!(message.contains("pixel limit"), "{message}");
+    }
+}

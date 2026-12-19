@@ -13,8 +13,12 @@ use crate::error::{RembgError, Result};
 
 /// Maximum width or height accepted for decoded images.
 const MAX_DECODED_DIMENSION: u32 = 32_768;
-/// Maximum decoded pixel count (64 million pixels).
-const MAX_DECODED_PIXELS: u64 = 64_000_000;
+/// Maximum decoded pixel count (16 million pixels, e.g. 4000x4000).
+///
+/// Keeps full-frame downstream working buffers (f32/f64 RGB, masks, cutouts)
+/// within a bounded fraction of the process memory budget while still allowing
+/// 4K (3840x2160) and 4000x3000 images.
+const MAX_DECODED_PIXELS: u64 = 16_000_000;
 /// Maximum decoded buffer size (512 MiB).
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -22,6 +26,32 @@ type Luma16Image = ImageBuffer<Luma<u16>, Vec<u16>>;
 type LumaA16Image = ImageBuffer<LumaA<u16>, Vec<u16>>;
 type Rgb16Image = ImageBuffer<Rgb<u16>, Vec<u16>>;
 type Rgba16Image = ImageBuffer<Rgba<u16>, Vec<u16>>;
+
+/// Compute `width * height` in pixels, rejecting overflowing dimensions.
+pub(crate) fn checked_pixel_count(width: u32, height: u32, operation: &str) -> Result<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| RembgError::InvalidInput(format!("{operation} dimensions overflow")))
+}
+
+/// Check that an image with the given dimensions fits within `limit` pixels.
+///
+/// Shared by the decoder and heavy post-decode stages so oversized requests
+/// fail before allocating full-frame working buffers.
+pub(crate) fn ensure_pixel_budget(
+    width: u32,
+    height: u32,
+    limit: u64,
+    operation: &str,
+) -> Result<u64> {
+    let pixels = checked_pixel_count(width, height, operation)?;
+    if pixels > limit {
+        return Err(RembgError::InvalidInput(format!(
+            "{operation} has {pixels} pixels, exceeding the limit of {limit}"
+        )));
+    }
+    Ok(pixels)
+}
 
 fn decode_image(data: &[u8], apply_orientation: bool) -> Result<DynamicImage> {
     if data.is_empty() {
@@ -59,14 +89,12 @@ fn decode_image(data: &[u8], apply_orientation: bool) -> Result<DynamicImage> {
             "decoded image dimensions {decoded_width}x{decoded_height} exceed the maximum of {MAX_DECODED_DIMENSION} pixels per side"
         )));
     }
-    let decoded_pixels = u64::from(decoded_width)
-        .checked_mul(u64::from(decoded_height))
-        .ok_or_else(|| RembgError::InvalidInput("decoded image dimensions overflow".into()))?;
-    if decoded_pixels > MAX_DECODED_PIXELS {
-        return Err(RembgError::InvalidInput(format!(
-            "decoded image has {decoded_pixels} pixels, exceeding the limit of {MAX_DECODED_PIXELS}"
-        )));
-    }
+    let decoded_pixels = ensure_pixel_budget(
+        decoded_width,
+        decoded_height,
+        MAX_DECODED_PIXELS,
+        "decoded image",
+    )?;
     let bytes_per_pixel = u64::from(decoder.color_type().bytes_per_pixel());
     let computed_bytes = decoded_pixels
         .checked_mul(bytes_per_pixel)
@@ -661,4 +689,44 @@ pub fn rgb_to_rgba(image: &RgbImage) -> RgbaImage {
         out.put_pixel(x, y, Rgba([*r, *g, *b, 255]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_budget_accepts_common_photo_and_4k_sizes() {
+        for (width, height) in [(3840u32, 2160u32), (4000, 3000), (4000, 4000)] {
+            let pixels = ensure_pixel_budget(width, height, MAX_DECODED_PIXELS, "decoded image")
+                .expect("size within decode budget");
+            assert_eq!(pixels, u64::from(width) * u64::from(height));
+        }
+    }
+
+    #[test]
+    fn pixel_budget_rejects_boundary_above_limit() {
+        // Exactly 16M pixels is allowed; one more row is rejected.
+        assert!(ensure_pixel_budget(4000, 4000, MAX_DECODED_PIXELS, "decoded image").is_ok());
+        let err = ensure_pixel_budget(4000, 4001, MAX_DECODED_PIXELS, "decoded image")
+            .expect_err("16,004,000 pixels must be rejected");
+        assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("16004000"), "{message}");
+        assert!(message.contains("exceeding the limit"), "{message}");
+        assert!(message.contains("16000000"), "{message}");
+
+        // 8000x8000 (64M) and 10000x10000 (100M) exceed the cap.
+        assert!(ensure_pixel_budget(8000, 8000, MAX_DECODED_PIXELS, "decoded image").is_err());
+        assert!(ensure_pixel_budget(10_000, 10_000, MAX_DECODED_PIXELS, "decoded image").is_err());
+    }
+
+    #[test]
+    fn pixel_budget_helper_honors_explicit_limit_and_overflow() {
+        assert!(ensure_pixel_budget(10, 10, 100, "test").is_ok());
+        let err = ensure_pixel_budget(10, 11, 100, "test").expect_err("limit exceeded");
+        assert!(matches!(err, RembgError::InvalidInput(_)));
+        assert!(err.to_string().contains("test has 110 pixels"), "{err}");
+        assert!(ensure_pixel_budget(u32::MAX, u32::MAX, u64::MAX, "test").is_ok());
+    }
 }

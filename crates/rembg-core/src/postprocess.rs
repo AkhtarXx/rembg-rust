@@ -3,9 +3,17 @@
 use image::GrayImage;
 use rayon::prelude::*;
 
+use crate::error::Result;
+use crate::image_ops::ensure_pixel_budget;
+
 /// Images with at least this many pixels parallelize row processing. Smaller
 /// images stay sequential to avoid Rayon scheduling overhead.
 const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
+/// Maximum mask pixel count accepted by mask post-processing.
+///
+/// At 16M pixels the Gaussian vertical buffer is about 128 MiB of `f64`; the
+/// other buffers are `u8` masks. Larger requests fail before allocating.
+pub(crate) const MAX_POSTPROCESS_PIXELS: u64 = 16_000_000;
 
 /// Erosion footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,6 +532,19 @@ pub fn post_process_mask(mask: &GrayImage) -> GrayImage {
     gray_from_buffer(width, height, output)
 }
 
+/// Checked mask post-processing with the pixel budget enforced before any
+/// full-frame Gaussian working buffer is allocated.
+pub(crate) fn try_post_process_mask(mask: &GrayImage) -> Result<GrayImage> {
+    let (width, height) = mask.dimensions();
+    ensure_pixel_budget(
+        width,
+        height,
+        MAX_POSTPROCESS_PIXELS,
+        "mask post-processing input",
+    )?;
+    Ok(post_process_mask(mask))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +695,16 @@ mod tests {
             .map(|&value| if value < 127.0 { 0 } else { 255 })
             .collect();
         assert_eq!(thresholded, expected_thresholded);
+    }
+
+    #[test]
+    fn postprocess_pixel_budget_accepts_16m_and_rejects_larger() {
+        assert!(ensure_pixel_budget(4000, 4000, MAX_POSTPROCESS_PIXELS, "mask").is_ok());
+        assert!(ensure_pixel_budget(3840, 2160, MAX_POSTPROCESS_PIXELS, "mask").is_ok());
+        let err = ensure_pixel_budget(4000, 4001, MAX_POSTPROCESS_PIXELS, "mask")
+            .expect_err("over postprocess budget");
+        assert!(matches!(err, crate::error::RembgError::InvalidInput(_)));
+        assert!(err.to_string().contains("exceeding the limit"), "{err}");
+        assert!(ensure_pixel_budget(8000, 8000, MAX_POSTPROCESS_PIXELS, "mask").is_err());
     }
 }

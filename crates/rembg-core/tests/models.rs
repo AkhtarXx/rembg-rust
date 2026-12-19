@@ -621,6 +621,30 @@ fn cloth_seg_resize_does_not_mix_labels() {
     }
 }
 
+#[test]
+fn cloth_seg_rejects_oversized_target_before_allocating_masks() {
+    // 4000 x 3001 is just over the 12M cloth target budget; the tiny 1x1
+    // label grid ensures the rejection happens before any full-size mask is
+    // allocated.
+    let error = postprocess_output(
+        OutputMode::ClothSeg,
+        &eye4(),
+        1,
+        4000,
+        3001,
+        &PredictOptions::default(),
+    )
+    .expect_err("oversized cloth target must fail");
+    match error {
+        RembgError::InvalidInput(message) => {
+            assert!(message.contains("cloth segmentation"), "{message}");
+            assert!(message.contains("12004000"), "{message}");
+            assert!(message.contains("12000000"), "{message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
 fn provider_list(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_string()).collect()
 }

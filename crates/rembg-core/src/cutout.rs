@@ -4,7 +4,10 @@ use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
 
 use crate::error::{RembgError, Result};
 use crate::image_ops::{to_rgb8, to_rgba8};
-use crate::matting::{estimate_alpha_cf, estimate_foreground_ml, trimap_from_mask};
+use crate::matting::{
+    ensure_foreground_budget, ensure_matting_pixel_budget, estimate_alpha_cf, trimap_from_mask,
+    try_estimate_foreground_ml,
+};
 use crate::session::Mask;
 
 /// Read a mask pixel, treating an empty mask as fully transparent instead of
@@ -204,8 +207,13 @@ pub fn putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
 /// Estimate the true foreground color and apply the mask as alpha.
 ///
 /// The alpha channel is copied from the mask unchanged; only RGB values are
-/// decontaminated using multilevel foreground estimation.
-pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
+/// decontaminated using multilevel foreground estimation. Images exceeding the
+/// foreground estimation pixel/memory budget return an error before any
+/// full-frame working buffers are allocated.
+pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> Result<RgbaImage> {
+    let (width, height) = (img.width(), img.height());
+    let pixel_count = ensure_foreground_budget(width, height)?;
+
     let converted_rgb;
     let rgb = if let Some(rgb) = img.as_rgb8() {
         rgb
@@ -213,8 +221,6 @@ pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
         converted_rgb = to_rgb8(img);
         &converted_rgb
     };
-    let (width, height) = (rgb.width(), rgb.height());
-    let pixel_count = (width as usize) * (height as usize);
     let mask_matches = mask_matches_image(mask, width, height);
 
     let mut alpha = Vec::with_capacity(pixel_count);
@@ -227,7 +233,7 @@ pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
             }
         }
     }
-    let foreground = estimate_foreground_ml(rgb, &alpha);
+    let foreground = try_estimate_foreground_ml(rgb, &alpha)?;
 
     let mut out = vec![0u8; pixel_count * 4];
     if mask_matches {
@@ -257,7 +263,7 @@ pub fn decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
             }
         }
     }
-    rgba_from_raw(width, height, out)
+    Ok(rgba_from_raw(width, height, out))
 }
 
 /// Closed-form alpha matting cutout.
@@ -271,6 +277,10 @@ pub fn alpha_matting_cutout(
     background_threshold: i32,
     erode_structure_size: i32,
 ) -> Result<RgbaImage> {
+    let (width, height) = (img.width(), img.height());
+    let pixel_count = ensure_matting_pixel_budget(width, height)?;
+    let _ = ensure_foreground_budget(width, height)?;
+
     let converted_rgb;
     let rgb = if let Some(rgb) = img.as_rgb8() {
         rgb
@@ -278,7 +288,12 @@ pub fn alpha_matting_cutout(
         converted_rgb = to_rgb8(img);
         &converted_rgb
     };
-    let (width, height) = (rgb.width(), rgb.height());
+    let (rgb_width, rgb_height) = (rgb.width(), rgb.height());
+    if (rgb_width, rgb_height) != (width, height) {
+        return Err(RembgError::Matting(
+            "converted RGB dimensions do not match the input image".into(),
+        ));
+    }
 
     // Normalize the mask to the image size defensively; sessions normally
     // return a mask matching the image.
@@ -297,13 +312,12 @@ pub fn alpha_matting_cutout(
         erode_structure_size,
     );
     let alpha = estimate_alpha_cf(rgb, &trimap)?;
-    let pixel_count = (width as usize) * (height as usize);
     if alpha.len() != pixel_count {
         return Err(RembgError::Matting(
             "alpha solver returned the wrong number of pixels".into(),
         ));
     }
-    let foreground = estimate_foreground_ml(rgb, &alpha);
+    let foreground = try_estimate_foreground_ml(rgb, &alpha)?;
     let mut out = vec![0u8; pixel_count * 4];
     for ((dst, fg), &a) in out
         .as_chunks_mut::<4>()

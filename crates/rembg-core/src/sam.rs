@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::download;
 use crate::error::{RembgError, Result};
+use crate::image_ops::ensure_pixel_budget;
 use crate::onnx::{OrtLoadOptions, OrtModel};
 use crate::paths;
 use crate::session::{Mask, PredictOptions, Session, SessionOptions};
@@ -18,6 +19,54 @@ use crate::session::{Mask, PredictOptions, Session, SessionOptions};
 pub const INPUT_HEIGHT: u32 = 684;
 pub const INPUT_WIDTH: u32 = 1024;
 pub const ENCODER_SIDE: u32 = 1024;
+
+/// Maximum original image pixel count accepted by SAM.
+///
+/// Covers 4000x3000 (12M) while bounding the full-frame `f64` RGB source
+/// conversion (~24 bytes/pixel) and mask warp buffers.
+pub(crate) const MAX_SAM_INPUT_PIXELS: u64 = 12_000_000;
+/// Maximum estimated float working-set bytes for a SAM affine warp (source
+/// `f64` values plus destination `f64` values).
+const MAX_SAM_WARP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Check the estimated `f64` working-set budget for a SAM affine warp.
+///
+/// `warp_affine_f64` (and `warp_affine_rgb`, which converts the source image
+/// to `f64`) allocates `source_pixels * channels` and
+/// `output_pixels * channels` `f64` values at 8 bytes each.
+fn ensure_sam_warp_budget(
+    source_w: u32,
+    source_h: u32,
+    channels: usize,
+    out_w: u32,
+    out_h: u32,
+    operation: &str,
+) -> Result<()> {
+    let channels = u64::try_from(channels)
+        .map_err(|_| RembgError::InvalidInput(format!("{operation} channel count overflow")))?;
+    let source_values = u64::from(source_w)
+        .checked_mul(u64::from(source_h))
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .ok_or_else(|| RembgError::InvalidInput(format!("{operation} dimensions overflow")))?;
+    let out_values = u64::from(out_w)
+        .checked_mul(u64::from(out_h))
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .ok_or_else(|| {
+            RembgError::InvalidInput(format!("{operation} output dimensions overflow"))
+        })?;
+    let estimated_bytes = source_values
+        .checked_add(out_values)
+        .and_then(|values| values.checked_mul(8))
+        .ok_or_else(|| RembgError::InvalidInput(format!("{operation} memory estimate overflow")))?;
+    if estimated_bytes > MAX_SAM_WARP_BYTES {
+        return Err(RembgError::InvalidInput(format!(
+            "{operation} requires about {} MiB of float working memory (limit {} MiB)",
+            estimated_bytes.div_ceil(1024 * 1024),
+            MAX_SAM_WARP_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
 
 const DEFAULT_SAM_MODEL: &str = "sam_vit_b_01ec64";
 const RELEASE_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
@@ -774,14 +823,15 @@ impl SamSession {
     }
 
     pub fn prepare_image(&self, image: &DynamicImage) -> Result<PreparedSamImage> {
-        let rgb = image.to_rgb8();
-        let width = rgb.width();
-        let height = rgb.height();
+        let (width, height) = (image.width(), image.height());
         if width == 0 || height == 0 {
             return Err(RembgError::InvalidInput(
                 "SAM input image has zero width or height".into(),
             ));
         }
+        ensure_pixel_budget(width, height, MAX_SAM_INPUT_PIXELS, "SAM input image")?;
+        let rgb = image.to_rgb8();
+        let (width, height) = (rgb.width(), rgb.height());
 
         let scale_x = f64::from(INPUT_WIDTH) / f64::from(width);
         let scale_y = f64::from(INPUT_HEIGHT) / f64::from(height);
@@ -789,6 +839,7 @@ impl SamSession {
         let transform_2x3 = [[scale, 0.0, 0.0], [0.0, scale, 0.0]];
         let transform = [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, 1.0]];
 
+        ensure_sam_warp_budget(width, height, 3, INPUT_WIDTH, INPUT_HEIGHT, "SAM RGB warp")?;
         let warped = warp_affine_rgb(&rgb, &transform_2x3, INPUT_WIDTH, INPUT_HEIGHT);
         let encoder_input: Vec<f32> = warped
             .as_raw()
@@ -928,12 +979,14 @@ impl PreparedSamImage {
             [inverse[1][0], inverse[1][1], inverse[1][2]],
         ];
         let (orig_h, orig_w) = self.original_size;
-        let output_len = (orig_w as usize)
-            .checked_mul(orig_h as usize)
-            .ok_or_else(|| RembgError::Matting("SAM mask dimensions overflow".into()))?;
+        let output_pixels =
+            ensure_pixel_budget(orig_w, orig_h, MAX_SAM_INPUT_PIXELS, "SAM mask output")?;
+        let output_len = usize::try_from(output_pixels)
+            .map_err(|_| RembgError::Matting("SAM mask dimensions overflow".into()))?;
         let plane = mask_h
             .checked_mul(mask_w)
             .ok_or_else(|| RembgError::Ort("SAM mask plane size overflow".into()))?;
+        ensure_sam_warp_budget(mask_w_u32, mask_h_u32, 1, orig_w, orig_h, "SAM mask warp")?;
         let mut union = vec![false; output_len];
         for mask_index in 0..num_masks {
             let start = mask_index
@@ -988,5 +1041,36 @@ impl Session for SamSession {
         validate_prompt(options.sam_prompt.as_ref(), (image.height(), image.width()))?;
         let prepared = self.prepare_image(image)?;
         prepared.predict(options.sam_prompt.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sam_input_pixel_budget_accepts_4000x3000_and_rejects_larger() {
+        assert!(ensure_pixel_budget(4000, 3000, MAX_SAM_INPUT_PIXELS, "SAM input image").is_ok());
+        assert!(ensure_pixel_budget(3840, 2160, MAX_SAM_INPUT_PIXELS, "SAM input image").is_ok());
+        let err = ensure_pixel_budget(4000, 3001, MAX_SAM_INPUT_PIXELS, "SAM input image")
+            .expect_err("over SAM input budget");
+        assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("exceeding the limit"), "{err}");
+        assert!(ensure_pixel_budget(8000, 8000, MAX_SAM_INPUT_PIXELS, "SAM input image").is_err());
+    }
+
+    #[test]
+    fn sam_warp_budget_accepts_12m_rgb_and_rejects_oversized_estimates() {
+        ensure_sam_warp_budget(4000, 3000, 3, INPUT_WIDTH, INPUT_HEIGHT, "SAM RGB warp")
+            .expect("4000x3000 RGB warp within budget");
+        ensure_sam_warp_budget(684, 1024, 1, 4000, 3000, "SAM mask warp")
+            .expect("4000x3000 mask warp within budget");
+
+        // 10,000 x 10,000 single-channel f64 source + output estimate (~1.6 GiB)
+        // exceeds the 512 MiB warp budget without allocating anything.
+        let err = ensure_sam_warp_budget(10_000, 10_000, 1, 10_000, 10_000, "SAM mask warp")
+            .expect_err("oversized warp estimate");
+        assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("MiB"), "{err}");
     }
 }
