@@ -14,6 +14,14 @@ use crate::error::{RembgError, Result};
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
+/// Hard upper bound on ONNX Runtime session replicas for any single model.
+///
+/// Large checkpoints can be 100-380 MiB per session, so eight replicas keeps
+/// the worst-case per-model footprint bounded even when a caller requests an
+/// explicit replica count. Callers that validate user input should reject
+/// values above this cap; [`OrtModel::load_with_replicas`] clamps defensively.
+pub const MAX_SESSION_REPLICAS: usize = 8;
+
 /// Model-size tiers for the automatic session replica policy.
 const SMALL_MODEL_BYTES: u64 = 32 * 1024 * 1024;
 const MEDIUM_MODEL_BYTES: u64 = 250 * 1024 * 1024;
@@ -365,7 +373,8 @@ impl OrtModel {
     /// Load an ONNX model with an explicit replica limit.
     ///
     /// `None` uses the memory-aware default policy from
-    /// [`default_replica_count`].
+    /// [`default_replica_count`]. Explicit limits are clamped to
+    /// `1..=MAX_SESSION_REPLICAS`.
     pub fn load_with_replicas(
         path: &Path,
         options: &OrtLoadOptions,
@@ -386,7 +395,17 @@ impl OrtModel {
         let model_bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
         let parallelism = available_parallelism();
         let max_replicas = match replicas {
-            Some(limit) => limit.max(1),
+            Some(limit) => {
+                let clamped = limit.clamp(1, MAX_SESSION_REPLICAS);
+                if clamped != limit {
+                    tracing::warn!(
+                        requested = limit,
+                        applied = clamped,
+                        "session replica limit clamped to supported range"
+                    );
+                }
+                clamped
+            }
             None => default_replica_count(model_bytes, parallelism),
         };
         let providers = selection.supported;

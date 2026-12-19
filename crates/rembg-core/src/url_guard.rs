@@ -6,8 +6,12 @@
 //! an output download to an internal service.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::time::Duration;
 
 use url::{Host, Url};
+
+const RESOLVE_ERROR: &str = "atlascloud output hostname could not be resolved";
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Validate an output URL and resolve it to public socket addresses.
 ///
@@ -37,9 +41,7 @@ pub(crate) fn validate_output_url(
         Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
         Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
         Host::Domain(domain) => {
-            let resolved = (domain, port)
-                .to_socket_addrs()
-                .map_err(|_| "atlascloud output hostname could not be resolved".to_owned())?;
+            let resolved = resolve_socket_addrs(domain, port)?;
             let mut ips = Vec::new();
             for addr in resolved {
                 let ip = addr.ip();
@@ -80,6 +82,34 @@ fn is_loopback_host(url: &Url) -> bool {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         None => false,
     }
+}
+
+/// Resolve `host:port` on a helper thread with a bounded wait so a hung system
+/// resolver cannot block the caller forever.
+fn resolve_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let host = host.to_owned();
+    resolve_with_timeout(RESOLVE_TIMEOUT, move || {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+}
+
+fn resolve_with_timeout<F>(timeout: Duration, resolve: F) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("rembg-output-dns".to_owned())
+        .spawn(move || {
+            let result = resolve().map_err(|_| RESOLVE_ERROR.to_owned());
+            let _ = sender.send(result);
+        })
+        .map_err(|_| RESOLVE_ERROR.to_owned())?;
+    receiver
+        .recv_timeout(timeout)
+        .unwrap_or_else(|_| Err(RESOLVE_ERROR.to_owned()))
 }
 
 /// Unwrap an IPv6 transition address to the IPv4 address it carries, if any.
@@ -228,4 +258,43 @@ fn v6_in_prefix(bits: u128, prefix: Ipv6Addr, prefix_len: u32) -> bool {
     }
     let mask = u128::MAX << (128 - prefix_len);
     (bits & mask) == (u128::from(prefix) & mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_with_timeout_returns_immediate_result() {
+        let expected = vec![SocketAddr::from(([127, 0, 0, 1], 443))];
+        let expected_clone = expected.clone();
+        let addrs = resolve_with_timeout(Duration::from_secs(1), move || Ok(expected_clone))
+            .expect("immediate resolution");
+        assert_eq!(addrs, expected);
+    }
+
+    #[test]
+    fn resolve_with_timeout_errors_when_resolver_hangs() {
+        let result = resolve_with_timeout(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 443))])
+        });
+        assert_eq!(result, Err(RESOLVE_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn resolve_socket_addrs_handles_ip_literals() {
+        let addrs = resolve_socket_addrs("127.0.0.1", 443).expect("literal resolution");
+        assert!(addrs.contains(&SocketAddr::from(([127, 0, 0, 1], 443))));
+    }
+
+    #[test]
+    fn validate_output_url_still_checks_literals_without_dns() {
+        let error = validate_output_url("https://127.0.0.1/x.png", false)
+            .expect_err("private literal rejected");
+        assert!(error.contains("private or internal address"), "{error}");
+        let (_, addrs) = validate_output_url("http://127.0.0.1:8080/x.png", true)
+            .expect("loopback test URL accepted");
+        assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 1], 8080))]);
+    }
 }

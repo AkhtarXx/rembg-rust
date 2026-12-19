@@ -12,8 +12,9 @@ use axum::Router;
 use axum::http::header::HeaderName;
 use axum::routing::get;
 use axum::serve::ListenerExt;
+use rembg_core::onnx::MAX_SESSION_REPLICAS;
 use rembg_core::session::{DefaultSessionFactory, SessionFactory};
-use rembg_core::{model_names, no_credentials_model_names};
+use rembg_core::{model_names, no_credentials_model_names, vitmatte};
 use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -30,10 +31,13 @@ pub struct ServerConfig {
     /// `max(64, max_sessions * 8)`.
     pub max_pending_sessions: Option<usize>,
     /// Inference threads applied to sessions when request extras do not
-    /// override them. `None` leaves ONNX Runtime / `OMP_NUM_THREADS` defaults.
+    /// override them, and to `ViTMatte` sessions. `None` leaves ONNX Runtime /
+    /// `OMP_NUM_THREADS` defaults.
     pub threads: Option<usize>,
     /// Maximum number of ONNX session replicas per loaded local model.
-    /// `None` uses the memory-aware automatic policy.
+    /// `None` uses the memory-aware automatic policy. Values are clamped to
+    /// `1..=MAX_SESSION_REPLICAS` when the app is built, and client-supplied
+    /// `extras.session_replicas` cannot override this setting.
     pub session_replicas: Option<usize>,
     /// Maximum concurrent image-processing requests; excess requests receive
     /// `503 Service Unavailable` with `Retry-After: 1`. Clamped to at least 1.
@@ -109,8 +113,24 @@ pub fn build_app(config: ServerConfig) -> Router {
     build_app_with_factory(config, Arc::new(DefaultSessionFactory))
 }
 
+fn normalize_config(mut config: ServerConfig) -> ServerConfig {
+    if let Some(replicas) = config.session_replicas {
+        let clamped = replicas.clamp(1, MAX_SESSION_REPLICAS);
+        if clamped != replicas {
+            tracing::warn!(
+                requested = replicas,
+                applied = clamped,
+                "server session_replicas clamped to supported range"
+            );
+        }
+        config.session_replicas = Some(clamped);
+    }
+    config
+}
+
 /// Build the router with an injected session factory.
 pub fn build_app_with_factory(config: ServerConfig, factory: Arc<dyn SessionFactory>) -> Router {
+    let config = normalize_config(config);
     let allowed = allowed_models(&config)
         .into_iter()
         .map(str::to_owned)
@@ -121,6 +141,7 @@ pub fn build_app_with_factory(config: ServerConfig, factory: Arc<dyn SessionFact
         None => SessionCache::new(config.max_sessions),
     };
     let in_flight = Arc::new(Semaphore::new(config.max_in_flight.max(1)));
+    vitmatte::configure_runtime(config.threads, config.session_replicas);
     let state = AppState {
         cache: Arc::new(cache),
         config: Arc::new(config),
@@ -222,5 +243,29 @@ mod tests {
         let config = ServerConfig::default();
         assert_eq!(config.session_replicas, None);
         assert_eq!(config.body_read_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn session_replicas_config_is_clamped() {
+        let zero = normalize_config(ServerConfig {
+            session_replicas: Some(0),
+            ..ServerConfig::default()
+        });
+        assert_eq!(zero.session_replicas, Some(1));
+
+        let high = normalize_config(ServerConfig {
+            session_replicas: Some(MAX_SESSION_REPLICAS + 5),
+            ..ServerConfig::default()
+        });
+        assert_eq!(high.session_replicas, Some(MAX_SESSION_REPLICAS));
+
+        let valid = normalize_config(ServerConfig {
+            session_replicas: Some(3),
+            ..ServerConfig::default()
+        });
+        assert_eq!(valid.session_replicas, Some(3));
+
+        let auto = normalize_config(ServerConfig::default());
+        assert_eq!(auto.session_replicas, None);
     }
 }

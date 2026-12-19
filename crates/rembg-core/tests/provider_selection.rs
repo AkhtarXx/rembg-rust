@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use rembg_core::onnx::{OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads};
+use rembg_core::onnx::{
+    MAX_SESSION_REPLICAS, OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads,
+};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -150,4 +152,23 @@ fn standard_load_uses_auto_replica_policy_and_stays_lazy() {
         OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model");
     assert!(model.max_replicas() >= 1);
     assert_eq!(model.loaded_replicas(), 1);
+}
+
+#[test]
+fn explicit_replica_limit_is_clamped_to_supported_range() {
+    let options = OrtLoadOptions {
+        threads: Some(1),
+        providers: vec!["CPUExecutionProvider".to_owned()],
+    };
+    let path = fixture("onnx/tiny_u2net.onnx");
+
+    let high = OrtModel::load_with_replicas(&path, &options, Some(usize::MAX))
+        .expect("load tiny model with clamped high replica limit");
+    assert_eq!(high.max_replicas(), MAX_SESSION_REPLICAS);
+    assert_eq!(high.loaded_replicas(), 1);
+
+    let low = OrtModel::load_with_replicas(&path, &options, Some(0))
+        .expect("load tiny model with clamped low replica limit");
+    assert_eq!(low.max_replicas(), 1);
+    assert_eq!(low.loaded_replicas(), 1);
 }
