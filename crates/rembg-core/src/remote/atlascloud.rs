@@ -10,8 +10,11 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT as USER_AGENT_HEAD
 use serde_json::{Value, json};
 
 use crate::error::{RembgError, Result};
-use crate::image_ops::{encode_png, extract_alpha, load_image_no_orientation, resize_mask_lanczos};
+use crate::image_ops::{
+    encode_png, extract_alpha, load_image_no_orientation, resize_mask_lanczos, to_rgb8, to_rgba8,
+};
 use crate::session::{PredictOptions, Session, SessionOptions};
+use crate::url_guard;
 
 pub const API_BASE: &str = "https://api.atlascloud.ai";
 pub const GENERATE_URL: &str = "https://api.atlascloud.ai/api/v1/model/generateImage";
@@ -20,6 +23,9 @@ pub const DEFAULT_MODEL: &str = "midjourney/v8.2/remove-background";
 pub const DEFAULT_TIMEOUT: f64 = 60.0;
 pub const POLL_INTERVAL: f64 = 2.0;
 pub const POLL_TIMEOUT: f64 = 180.0;
+pub const MAX_TIMEOUT_SECONDS: f64 = 300.0;
+pub const MAX_POLL_TIMEOUT_SECONDS: f64 = 1_800.0;
+pub const MAX_MODEL_ID_LEN: usize = 128;
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!("rembg/", env!("CARGO_PKG_VERSION"));
 
@@ -70,7 +76,7 @@ pub struct AtlasCloudSession {
 impl AtlasCloudSession {
     pub fn new(options: &SessionOptions) -> Result<Self> {
         let api_key = resolve_api_key(options)?;
-        let model = resolve_model(options);
+        let model = resolve_model(options)?;
         let timeout = resolve_positive_timeout(options.timeout, "timeout")?;
         let poll_timeout = options.poll_timeout.unwrap_or(POLL_TIMEOUT);
         let poll_duration = resolve_non_negative_duration(poll_timeout, "poll_timeout")?;
@@ -322,16 +328,27 @@ impl AtlasCloudSession {
     }
 
     fn fetch(&self, url: &str) -> Result<Vec<u8>> {
-        let is_https = url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https");
-        if !is_https && !self.allow_http_output {
-            return Err(RembgError::Remote(format!(
-                "atlascloud returned a non-https output URL: {url}"
-            )));
+        // Output URLs come from the remote service, so they are untrusted:
+        // require HTTPS (except explicit localhost test servers), reject
+        // private/internal IPs and DNS answers, and pin the connection to the
+        // validated addresses to prevent DNS rebinding.
+        let (validated_url, addrs) = url_guard::validate_output_url(url, self.allow_http_output)
+            .map_err(RembgError::Remote)?;
+        let mut builder = Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(url::Host::Domain(domain)) = validated_url.host() {
+            builder = builder.resolve_to_addrs(domain, &addrs);
         }
+        let client = builder.build().map_err(|e| {
+            RembgError::Remote(format!(
+                "failed to create atlascloud output HTTP client: {e}"
+            ))
+        })?;
 
-        let response = self
-            .client
-            .get(url)
+        let response = client
+            .get(validated_url.as_str())
             .header(USER_AGENT_HEADER, USER_AGENT)
             .send()
             .map_err(|e| RembgError::Remote(format!("atlascloud output download failed: {e}")))?;
@@ -340,6 +357,14 @@ impl AtlasCloudSession {
             return Err(RembgError::Remote(format!(
                 "atlascloud output download failed ({}): {url}",
                 status.as_u16()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_OUTPUT_RESPONSE_BYTES as u64)
+        {
+            return Err(RembgError::Remote(format!(
+                "atlascloud output download failed: response exceeds {MAX_OUTPUT_RESPONSE_BYTES} byte limit"
             )));
         }
         read_limited(response, MAX_OUTPUT_RESPONSE_BYTES)
@@ -403,8 +428,34 @@ fn resolve_api_key(options: &SessionOptions) -> Result<String> {
         })
 }
 
-fn resolve_model(options: &SessionOptions) -> String {
-    options
+fn validate_model_id(model: &str) -> Result<()> {
+    if model.is_empty() || model.len() > MAX_MODEL_ID_LEN {
+        return Err(RembgError::InvalidInput(format!(
+            "atlascloud model must be between 1 and {MAX_MODEL_ID_LEN} characters"
+        )));
+    }
+    if !model
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(RembgError::InvalidInput(
+            "atlascloud model may only contain ASCII letters, digits, '.', '_', '-', and '/'"
+                .into(),
+        ));
+    }
+    if model
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(RembgError::InvalidInput(
+            "atlascloud model must not contain empty or relative path segments".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_model(options: &SessionOptions) -> Result<String> {
+    let model = options
         .model
         .as_deref()
         .filter(|model| !model.is_empty())
@@ -414,7 +465,9 @@ fn resolve_model(options: &SessionOptions) -> String {
                 .ok()
                 .filter(|model| !model.is_empty())
         })
-        .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    validate_model_id(&model)?;
+    Ok(model)
 }
 
 fn resolve_positive_timeout(value: Option<f64>, name: &str) -> Result<Duration> {
@@ -422,6 +475,11 @@ fn resolve_positive_timeout(value: Option<f64>, name: &str) -> Result<Duration> 
     if !seconds.is_finite() || seconds <= 0.0 {
         return Err(RembgError::InvalidInput(format!(
             "atlascloud {name} must be a finite positive number of seconds"
+        )));
+    }
+    if seconds > MAX_TIMEOUT_SECONDS {
+        return Err(RembgError::InvalidInput(format!(
+            "atlascloud {name} must be at most {MAX_TIMEOUT_SECONDS} seconds"
         )));
     }
     Duration::try_from_secs_f64(seconds).map_err(|_| {
@@ -435,6 +493,11 @@ fn resolve_non_negative_duration(seconds: f64, name: &str) -> Result<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(RembgError::InvalidInput(format!(
             "atlascloud {name} must be a finite non-negative number of seconds"
+        )));
+    }
+    if seconds > MAX_POLL_TIMEOUT_SECONDS {
+        return Err(RembgError::InvalidInput(format!(
+            "atlascloud {name} must be at most {MAX_POLL_TIMEOUT_SECONDS} seconds"
         )));
     }
     Duration::try_from_secs_f64(seconds).map_err(|_| {
@@ -458,8 +521,8 @@ fn has_alpha(image: &DynamicImage) -> bool {
 fn normalize_for_upload(image: &DynamicImage) -> DynamicImage {
     match image {
         DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => image.clone(),
-        _ if has_alpha(image) => DynamicImage::ImageRgba8(image.to_rgba8()),
-        _ => DynamicImage::ImageRgb8(image.to_rgb8()),
+        _ if has_alpha(image) => DynamicImage::ImageRgba8(to_rgba8(image)),
+        _ => DynamicImage::ImageRgb8(to_rgb8(image)),
     }
 }
 

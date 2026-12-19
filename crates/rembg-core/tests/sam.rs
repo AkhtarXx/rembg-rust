@@ -1,12 +1,16 @@
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::PathBuf;
+
 use image::{Rgb, RgbImage};
 use md5::{Digest, Md5};
 use rembg_core::error::RembgError;
 use rembg_core::sam::{
-    PromptMark, SAM_CHECKSUMS, SAM_MODELS, apply_coords, download_models, file_matches_hash,
-    get_input_points, get_preprocess_shape, invert_3x3, known_hash, validate_prompt,
-    verify_existing_file, warp_affine_f64, warp_affine_rgb,
+    MAX_PROMPT_MARKS, PromptMark, SAM_CHECKSUMS, SAM_MODELS, apply_coords,
+    assemble_sidecar_from_parts, download_models, file_matches_hash, get_input_points,
+    get_preprocess_shape, invert_3x3, known_hash, sidecar_checksum_path, validate_prompt,
+    verify_existing_file, verify_existing_sidecar, verify_sidecar_checksum, warp_affine_f64,
+    warp_affine_rgb, write_sidecar_checksum,
 };
 use rembg_core::session::SessionOptions;
 use serde_json::{Value, json};
@@ -475,6 +479,111 @@ fn validate_prompt_rejects_malformed_point_and_rectangle_marks() {
     invalid_prompt_value(&json!([{"type": "point", "data": [1, 2]}]));
     invalid_prompt_value(&json!([{"type": "rectangle"}]));
     invalid_prompt_value(&json!([{"type": "rectangle", "data": [1, 2, 3]}]));
+}
+
+#[test]
+fn validate_prompt_rejects_too_many_marks() {
+    let too_many: Vec<Value> = (0..=MAX_PROMPT_MARKS)
+        .map(|index| json!({"type": "point", "label": 1, "data": [index % 100, index % 50]}))
+        .collect();
+    let result = validate_prompt(Some(&json!(too_many)), (100, 100));
+    assert!(
+        matches!(result, Err(RembgError::InvalidPrompt(_))),
+        "{result:?}"
+    );
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("at most"), "{message}");
+    assert!(message.contains(&MAX_PROMPT_MARKS.to_string()), "{message}");
+
+    let at_limit: Vec<Value> = (0..MAX_PROMPT_MARKS)
+        .map(|index| json!({"type": "point", "label": 1, "data": [index % 100, index % 50]}))
+        .collect();
+    let accepted = validate_prompt(Some(&json!(at_limit)), (100, 100)).expect("at limit");
+    assert_eq!(accepted.len(), MAX_PROMPT_MARKS);
+
+    // Ignored mark types still count toward the raw prompt mark cap.
+    let ignored: Vec<Value> = (0..=MAX_PROMPT_MARKS)
+        .map(|_| json!({"type": "polygon"}))
+        .collect();
+    assert!(matches!(
+        validate_prompt(Some(&json!(ignored)), (100, 100)),
+        Err(RembgError::InvalidPrompt(_))
+    ));
+}
+
+#[test]
+fn vit_h_sidecar_checksum_helpers_detect_tampering_and_reassemble() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let target = temp.path();
+    let parts: Vec<PathBuf> = (0..3u8)
+        .map(|index| {
+            let path = target.join(format!("part-{index}.bin"));
+            std::fs::write(&path, vec![b'a' + index; 17 + usize::from(index) * 5])
+                .expect("write part");
+            path
+        })
+        .collect();
+    let expected: Vec<u8> = parts
+        .iter()
+        .flat_map(|path| std::fs::read(path).expect("read part"))
+        .collect();
+
+    let sidecar = target.join("sam_vit_h_4b8939.encoder_data.bin");
+    let checksum = sidecar_checksum_path(&sidecar);
+    assert_eq!(
+        checksum,
+        target.join("sam_vit_h_4b8939.encoder_data.bin.sha256")
+    );
+
+    assemble_sidecar_from_parts(target, &sidecar, &parts).expect("assemble");
+    assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), expected);
+    assert!(verify_sidecar_checksum(&sidecar, &checksum));
+    let stored = std::fs::read_to_string(&checksum).expect("read checksum");
+    assert_eq!(stored.trim().len(), 64);
+    assert!(stored.trim().bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    // Tamper sidecar -> rejected; reassembling from verified parts repairs it.
+    let mut tampered = std::fs::read(&sidecar).expect("read sidecar");
+    tampered[0] ^= 0xff;
+    std::fs::write(&sidecar, &tampered).expect("tamper sidecar");
+    assert!(!verify_sidecar_checksum(&sidecar, &checksum));
+    assemble_sidecar_from_parts(target, &sidecar, &parts).expect("reassemble");
+    assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), expected);
+    assert!(verify_sidecar_checksum(&sidecar, &checksum));
+
+    // Tamper or remove metadata -> rejected; rewriting metadata repairs it.
+    std::fs::write(&checksum, "0".repeat(64)).expect("tamper checksum");
+    assert!(!verify_sidecar_checksum(&sidecar, &checksum));
+    std::fs::remove_file(&checksum).expect("remove checksum");
+    assert!(!verify_sidecar_checksum(&sidecar, &checksum));
+    write_sidecar_checksum(&sidecar, &checksum).expect("write checksum");
+    assert!(verify_sidecar_checksum(&sidecar, &checksum));
+
+    // Missing sidecar is rejected even when metadata exists.
+    let other = target.join("missing.bin");
+    let other_checksum = sidecar_checksum_path(&other);
+    std::fs::write(
+        &other_checksum,
+        std::fs::read(&checksum).expect("read checksum"),
+    )
+    .expect("write other checksum");
+    assert!(!verify_sidecar_checksum(&other, &other_checksum));
+}
+
+#[test]
+fn verify_existing_sidecar_requires_metadata_unless_checksums_disabled() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let sidecar = temp.path().join("sam_vit_h_4b8939.encoder_data.bin");
+    std::fs::write(&sidecar, b"fake sidecar").expect("write sidecar");
+    let disabled = std::env::var_os("MODEL_CHECKSUM_DISABLED").is_some();
+    if disabled {
+        assert!(verify_existing_sidecar(&sidecar));
+    } else {
+        assert!(!verify_existing_sidecar(&sidecar));
+        write_sidecar_checksum(&sidecar, &sidecar_checksum_path(&sidecar)).expect("write checksum");
+        assert!(verify_existing_sidecar(&sidecar));
+    }
+    assert!(!verify_existing_sidecar(&temp.path().join("missing.bin")));
 }
 
 #[test]

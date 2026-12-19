@@ -176,6 +176,26 @@ fn all_unknown_trimap_is_rejected_like_pymatting() {
 }
 
 #[test]
+fn oversized_unknown_region_is_rejected_with_clear_error() {
+    // 1000x1000 with almost every pixel unknown exceeds the sparse solver
+    // budget and must fail before building the sparse system instead of
+    // attempting a multi-gigabyte allocation.
+    let image = RgbImage::from_pixel(1000, 1000, Rgb([120, 130, 140]));
+    let trimap = GrayImage::from_fn(1000, 1000, |x, y| {
+        Luma([match (x, y) {
+            (0, 0) => 255,
+            (999, 999) => 0,
+            _ => 128,
+        }])
+    });
+    let err = estimate_alpha_cf(&image, &trimap).unwrap_err();
+    assert!(matches!(err, RembgError::Matting(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("too large"), "{message}");
+    assert!(message.contains("unknown pixels"), "{message}");
+}
+
+#[test]
 fn foreground_ml_handles_alpha_length_mismatch() {
     let image = RgbImage::from_fn(4, 3, |x, y| Rgb([(x * 20) as u8, (y * 20) as u8, 40]));
     let foreground = estimate_foreground_ml(&image, &[0.5, 0.5]);

@@ -1,5 +1,6 @@
 //! Segment Anything (SAM) encoder/decoder session and prompt handling.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,13 @@ const VIT_H_SIDECAR_FNAME: &str = "sam_vit_h_4b8939.encoder_data.bin";
 
 /// Allowlisted SAM checkpoint names.
 pub const SAM_MODELS: &[&str] = &["sam_vit_b_01ec64", "sam_vit_l_0b3195", "sam_vit_h_4b8939"];
+
+/// Maximum number of prompt marks accepted per SAM request.
+///
+/// Rectangles expand into two points, so this bounds the decoder point tensors
+/// to at most `2 * MAX_PROMPT_MARKS + 1` entries and rejects oversized prompt
+/// payloads before tensor construction.
+pub const MAX_PROMPT_MARKS: usize = 256;
 
 /// md5 of every SAM release asset, keyed by filename.
 ///
@@ -124,13 +132,156 @@ pub fn file_matches_hash(path: &Path, expected_hash: &str) -> Result<bool> {
 /// `false` so the caller re-downloads it. When `MODEL_CHECKSUM_DISABLED` is set
 /// any regular file is accepted, matching the historical behavior.
 pub fn verify_existing_file(fname: &str, path: &Path) -> bool {
-    if !path.is_file() {
+    if !is_regular_file(path) {
         return false;
     }
     let Some(expected) = known_hash(fname) else {
         return true;
     };
     file_matches_hash(path, expected).unwrap_or(false)
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// Path of the SHA-256 metadata file stored next to an assembled `vit_h` sidecar.
+pub fn sidecar_checksum_path(sidecar_path: &Path) -> PathBuf {
+    let mut name = sidecar_path
+        .file_name()
+        .map_or_else(OsString::new, ToOwned::to_owned);
+    name.push(".sha256");
+    sidecar_path.with_file_name(name)
+}
+
+/// Verify a `vit_h` encoder data sidecar against its stored SHA-256 metadata.
+///
+/// Both files must be regular files and the metadata must contain the
+/// lowercase or uppercase SHA-256 hex digest of the sidecar (optionally
+/// prefixed with `sha256:`). This helper does not consult
+/// `MODEL_CHECKSUM_DISABLED`.
+pub fn verify_sidecar_checksum(sidecar_path: &Path, checksum_path: &Path) -> bool {
+    if !is_regular_file(sidecar_path) || !is_regular_file(checksum_path) {
+        return false;
+    }
+    let Ok(metadata) = std::fs::read_to_string(checksum_path) else {
+        return false;
+    };
+    let expected = metadata.trim();
+    let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    let expected = expected.to_ascii_lowercase();
+    download::file_hash(sidecar_path, download::HashAlgorithm::Sha256)
+        .is_ok_and(|actual| actual == expected)
+}
+
+/// Atomically write SHA-256 metadata for an assembled `vit_h` sidecar.
+pub fn write_sidecar_checksum(sidecar_path: &Path, checksum_path: &Path) -> Result<()> {
+    let digest = download::file_hash(sidecar_path, download::HashAlgorithm::Sha256)?;
+    let parent = checksum_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".sam_vit_h_sidecar_sha256.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        writer.write_all(digest.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(checksum_path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn finalize_sidecar(tmp: tempfile::NamedTempFile, sidecar_path: &Path) -> Result<()> {
+    tmp.as_file().sync_all()?;
+    tmp.persist(sidecar_path).map_err(|error| error.error)?;
+    write_sidecar_checksum(sidecar_path, &sidecar_checksum_path(sidecar_path))
+}
+
+/// Assemble a `vit_h` encoder data sidecar from verified part files and write
+/// its SHA-256 metadata atomically.
+///
+/// The caller is responsible for verifying each part before passing its path.
+pub fn assemble_sidecar_from_parts(
+    target: &Path,
+    sidecar_path: &Path,
+    part_paths: &[PathBuf],
+) -> Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".sam_vit_h_4b8939.encoder_data.")
+        .suffix(".tmp")
+        .tempfile_in(target)?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        for part_path in part_paths {
+            let mut part_file = File::open(part_path)?;
+            std::io::copy(&mut part_file, &mut writer)?;
+        }
+        writer.flush()?;
+    }
+    finalize_sidecar(tmp, sidecar_path)
+}
+
+/// Whether an existing `vit_h` sidecar is reusable.
+///
+/// With checksum verification enabled the sidecar must be a regular file whose
+/// SHA-256 matches the adjacent `.sha256` metadata file. When
+/// `MODEL_CHECKSUM_DISABLED` is set any regular file is accepted, matching the
+/// historical behavior for other SAM assets.
+pub fn verify_existing_sidecar(sidecar_path: &Path) -> bool {
+    if !is_regular_file(sidecar_path) {
+        return false;
+    }
+    if paths::checksum_disabled() {
+        return true;
+    }
+    verify_sidecar_checksum(sidecar_path, &sidecar_checksum_path(sidecar_path))
+}
+
+fn vit_h_part_paths(target: &Path) -> Vec<(String, String, PathBuf)> {
+    (1..=3u32)
+        .map(|part| {
+            let fname = format!("sam_vit_h_4b8939.encoder_data.{part}.bin");
+            let url = format!("{RELEASE_URL}{fname}");
+            let path = target.join(&fname);
+            (fname, url, path)
+        })
+        .collect()
+}
+
+fn vit_h_parts_verified(target: &Path) -> bool {
+    vit_h_part_paths(target)
+        .iter()
+        .all(|(fname, _, path)| verify_existing_file(fname, path))
+}
+
+fn assemble_vit_h_sidecar(target: &Path, sidecar_path: &Path) -> Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".sam_vit_h_4b8939.encoder_data.")
+        .suffix(".tmp")
+        .tempfile_in(target)?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        for (part_fname, part_url, part_path) in vit_h_part_paths(target) {
+            download::retrieve(
+                &part_url,
+                known_hash(&part_fname),
+                &part_fname,
+                target,
+                true,
+            )?;
+            let mut part_file = File::open(&part_path)?;
+            std::io::copy(&mut part_file, &mut writer)?;
+            drop(part_file);
+            std::fs::remove_file(&part_path)?;
+        }
+        writer.flush()?;
+    }
+    finalize_sidecar(tmp, sidecar_path)
 }
 
 /// Validate `sam_model` before any filesystem or network work happens.
@@ -166,15 +317,26 @@ pub fn download_models(options: &SessionOptions) -> Result<(PathBuf, PathBuf)> {
 
     // The large encoder loads `encoder_data.bin` as a sidecar from its own
     // directory, so encoder and blob have to stay together. Only reuse a
-    // previous download when the whole set is present in one place. The
-    // sidecar is assembled from individually verified parts and has no pinned
-    // combined digest, so only its presence is checked here.
+    // previous download when the whole set is present in one place and the
+    // assembled sidecar matches its SHA-256 metadata. If the sidecar or its
+    // metadata was tampered with, try rebuilding it from verified parts that
+    // are already present before falling through to the download path.
     if let (Some(encoder), Some(decoder)) = (existing_encoder, existing_decoder) {
         let encoder_dir = encoder.parent();
         let same_dir = encoder_dir == decoder.parent();
         let needs_blob = fname_encoder == VIT_H_ENCODER_FNAME;
-        let blob_ok =
-            !needs_blob || encoder_dir.is_some_and(|dir| dir.join(VIT_H_SIDECAR_FNAME).is_file());
+        if same_dir
+            && needs_blob
+            && let Some(dir) = encoder_dir
+        {
+            let sidecar_path = dir.join(VIT_H_SIDECAR_FNAME);
+            if !verify_existing_sidecar(&sidecar_path) && vit_h_parts_verified(dir) {
+                assemble_vit_h_sidecar(dir, &sidecar_path)?;
+            }
+        }
+        let blob_ok = !needs_blob
+            || encoder_dir
+                .is_some_and(|dir| verify_existing_sidecar(&dir.join(VIT_H_SIDECAR_FNAME)));
         if same_dir && blob_ok {
             return Ok((encoder, decoder));
         }
@@ -202,34 +364,8 @@ pub fn download_models(options: &SessionOptions) -> Result<(PathBuf, PathBuf)> {
     )?;
 
     let sidecar_path = target.join(VIT_H_SIDECAR_FNAME);
-    if fname_encoder == VIT_H_ENCODER_FNAME && !sidecar_path.exists() {
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".sam_vit_h_4b8939.encoder_data.")
-            .suffix(".tmp")
-            .tempfile_in(&target)?;
-        {
-            let mut writer = BufWriter::new(&mut tmp);
-            for part in 1..=3u32 {
-                let part_fname = format!("sam_vit_h_4b8939.encoder_data.{part}.bin");
-                let part_url = format!("{RELEASE_URL}{part_fname}");
-                download::retrieve(
-                    &part_url,
-                    known_hash(&part_fname),
-                    &part_fname,
-                    &target,
-                    true,
-                )?;
-
-                let part_path = target.join(&part_fname);
-                let mut part_file = File::open(&part_path)?;
-                std::io::copy(&mut part_file, &mut writer)?;
-                drop(part_file);
-                std::fs::remove_file(&part_path)?;
-            }
-            writer.flush()?;
-        }
-        tmp.as_file().sync_all()?;
-        let _persisted = tmp.persist(&sidecar_path).map_err(|error| error.error)?;
+    if fname_encoder == VIT_H_ENCODER_FNAME && !verify_existing_sidecar(&sidecar_path) {
+        assemble_vit_h_sidecar(&target, &sidecar_path)?;
     }
 
     Ok((target.join(&fname_encoder), target.join(&fname_decoder)))
@@ -476,6 +612,12 @@ pub fn validate_prompt(
     let items = value
         .as_array()
         .ok_or_else(|| invalid_prompt("prompt must be an array of marks"))?;
+    if items.len() > MAX_PROMPT_MARKS {
+        return Err(invalid_prompt(format!(
+            "prompt contains {} marks; at most {MAX_PROMPT_MARKS} marks are supported",
+            items.len()
+        )));
+    }
 
     // Schema pass, equivalent to the fastjsonschema check in Python.
     for (index, item) in items.iter().enumerate() {
