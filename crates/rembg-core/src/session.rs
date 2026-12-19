@@ -34,6 +34,9 @@ pub struct SessionOptions {
     pub poll_timeout: Option<f64>,
     /// Inference threads (falls back to `OMP_NUM_THREADS`).
     pub threads: Option<usize>,
+    /// Maximum number of ONNX session replicas per loaded local model.
+    /// `None` uses the memory-aware automatic policy.
+    pub session_replicas: Option<usize>,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -49,6 +52,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("timeout", &self.timeout)
             .field("poll_timeout", &self.poll_timeout)
             .field("threads", &self.threads)
+            .field("session_replicas", &self.session_replicas)
             .finish()
     }
 }
@@ -101,6 +105,7 @@ impl SessionOptions {
         let mut normalized = Self {
             providers: self.providers.clone(),
             threads: self.threads,
+            session_replicas: self.session_replicas,
             ..Self::default()
         };
         if model == "sam" {
@@ -109,15 +114,22 @@ impl SessionOptions {
         } else if crate::models::model_requires_credentials(model) {
             normalized.api_key = self.api_key.clone();
             normalized.timeout = self.timeout;
-            normalized.poll_timeout = self.poll_timeout;
             if model != "withoutbg" {
                 normalized.model = self.model.clone();
+                normalized.poll_timeout = self.poll_timeout;
             }
         } else if CUSTOM_MODEL_NAMES.contains(&model) {
             normalized.model_path = self.model_path.as_deref().map(canonical_model_path);
         }
         normalized
     }
+}
+
+/// Whether computing a cache key for this model may touch the filesystem
+/// (custom ONNX paths are canonicalized). Callers on async worker threads can
+/// use this to offload key computation to a blocking thread.
+pub fn cache_key_needs_blocking(model: &str, options: &SessionOptions) -> bool {
+    CUSTOM_MODEL_NAMES.contains(&model) && options.model_path.is_some()
 }
 
 /// Per-prediction options that do not affect which session is built.

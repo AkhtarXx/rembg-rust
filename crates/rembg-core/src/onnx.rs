@@ -1,16 +1,98 @@
 //! Thin wrapper around `ort` (ONNX Runtime) used by every local session.
 
-use std::path::Path;
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::DynTensor;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::{RembgError, Result};
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+
+/// Model-size tiers for the automatic session replica policy.
+const SMALL_MODEL_BYTES: u64 = 32 * 1024 * 1024;
+const MEDIUM_MODEL_BYTES: u64 = 250 * 1024 * 1024;
+const SMALL_MODEL_MAX_REPLICAS: usize = 4;
+const MEDIUM_MODEL_MAX_REPLICAS: usize = 2;
+
+thread_local! {
+    static REPLICA_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Run `f` with an explicit replica limit applied to local ONNX models loaded
+/// on this thread.
+///
+/// This is a narrow bridge for callers that create sessions through a factory
+/// which does not yet forward [`crate::session::SessionOptions::session_replicas`]
+/// into the ONNX loader. `None` leaves the automatic memory-aware policy in
+/// place.
+pub fn with_replica_override<T>(replicas: Option<usize>, f: impl FnOnce() -> T) -> T {
+    let Some(limit) = replicas else {
+        return f();
+    };
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLICA_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = REPLICA_OVERRIDE.with(|slot| slot.replace(Some(limit)));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn replica_override() -> Option<usize> {
+    REPLICA_OVERRIDE.with(Cell::get)
+}
+
+fn available_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .max(1)
+}
+
+/// Memory-aware default replica cap for a local model.
+///
+/// Small models (<= 32 MiB, e.g. `u2netp`) may use up to
+/// `min(available_parallelism, 4)` replicas; medium models (<= 250 MiB) up to
+/// `min(available_parallelism, 2)`; large models stay at one replica.
+pub fn default_replica_count(model_bytes: u64, available_parallelism: usize) -> usize {
+    let parallelism = available_parallelism.max(1);
+    if model_bytes <= SMALL_MODEL_BYTES {
+        parallelism.clamp(1, SMALL_MODEL_MAX_REPLICAS)
+    } else if model_bytes <= MEDIUM_MODEL_BYTES {
+        parallelism.clamp(1, MEDIUM_MODEL_MAX_REPLICAS)
+    } else {
+        1
+    }
+}
+
+/// Per-session intra-op thread budget for a replica pool.
+///
+/// Explicit threads are respected. When the caller leaves threads unset and
+/// more than one replica is allowed, each replica gets
+/// `max(1, available_parallelism / replicas)` intra-op threads so the pool
+/// does not oversubscribe the CPU.
+pub fn replica_intra_threads(
+    explicit_threads: Option<usize>,
+    replicas: usize,
+    available_parallelism: usize,
+) -> Option<usize> {
+    if explicit_threads.is_some() {
+        return explicit_threads;
+    }
+    if replicas <= 1 {
+        return None;
+    }
+    let parallelism = available_parallelism.max(1);
+    Some((parallelism / replicas.max(1)).max(1))
+}
 
 fn ort_error(error: impl std::fmt::Display) -> RembgError {
     RembgError::Ort(error.to_string())
@@ -230,11 +312,77 @@ fn build_session(
     builder.commit_from_file(path).map_err(ort_error)
 }
 
+fn load_session(
+    env: &Environment,
+    path: &Path,
+    options: &OrtLoadOptions,
+    use_accelerators: bool,
+    warn_on_fallback: bool,
+) -> Result<(Session, bool)> {
+    if use_accelerators {
+        match build_session(env, path, options, true) {
+            Ok(session) => Ok((session, true)),
+            Err(first_error) => {
+                if warn_on_fallback {
+                    tracing::warn!(
+                        "{}; falling back to CPU ({first_error})",
+                        provider_fallback_warning(&options.providers, &[CPU_PROVIDER.into()])
+                            .unwrap_or_else(|| "execution provider failed".into())
+                    );
+                }
+                build_session(env, path, options, false).map(|session| (session, false))
+            }
+        }
+    } else {
+        build_session(env, path, options, false).map(|session| (session, false))
+    }
+}
+
+struct ReplicaSpec {
+    path: PathBuf,
+    options: OrtLoadOptions,
+    use_accelerators: AtomicBool,
+}
+
+struct PoolSlot {
+    session: Arc<Mutex<Session>>,
+    busy: bool,
+}
+
+struct PoolState {
+    sessions: Vec<PoolSlot>,
+    loading: bool,
+}
+
 /// A loaded ONNX model that can be executed repeatedly.
+///
+/// The model owns a lazy, bounded pool of ONNX Runtime sessions. One session
+/// is loaded eagerly by [`OrtModel::load`]; additional replicas are created
+/// only when every existing session is busy and the pool is below its
+/// replica cap. A single loader at a time avoids a thundering herd of session
+/// constructions.
 pub struct OrtModel {
-    session: Mutex<Session>,
     input_names: Vec<String>,
     output_names: Vec<String>,
+    max_replicas: usize,
+    spec: ReplicaSpec,
+    pool: Mutex<PoolState>,
+    pool_changed: Condvar,
+}
+
+struct SlotLease<'a> {
+    model: &'a OrtModel,
+    index: usize,
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.model.pool.lock();
+        if let Some(slot) = state.sessions.get_mut(self.index) {
+            slot.busy = false;
+        }
+        self.model.pool_changed.notify_all();
+    }
 }
 
 impl OrtModel {
@@ -242,6 +390,19 @@ impl OrtModel {
     /// a warning if the requested provider was not compiled in or cannot be
     /// loaded at runtime.
     pub fn load(path: &Path, options: &OrtLoadOptions) -> Result<Self> {
+        Self::load_with_replicas(path, options, None)
+    }
+
+    /// Load an ONNX model with an explicit replica limit.
+    ///
+    /// `None` uses a scoped override installed with [`with_replica_override`]
+    /// if present, otherwise the memory-aware default policy from
+    /// [`default_replica_count`].
+    pub fn load_with_replicas(
+        path: &Path,
+        options: &OrtLoadOptions,
+        replicas: Option<usize>,
+    ) -> Result<Self> {
         let env = init_ort()?;
         // With no explicit provider list, mirror Python's automatic selection
         // by using every accelerator compiled into this build. Any non-empty
@@ -254,29 +415,22 @@ impl OrtModel {
             tracing::warn!(%warning, "requested execution provider is not compiled into this build");
         }
 
+        let model_bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+        let parallelism = available_parallelism();
+        let max_replicas = match replicas.or_else(replica_override) {
+            Some(limit) => limit.max(1),
+            None => default_replica_count(model_bytes, parallelism),
+        };
         let effective = OrtLoadOptions {
-            threads: options.threads,
+            threads: replica_intra_threads(options.threads, max_replicas, parallelism),
             providers: selection.supported,
         };
         let use_accelerators = effective
             .providers
             .iter()
             .any(|p| !p.eq_ignore_ascii_case(CPU_PROVIDER));
-        let session = if use_accelerators {
-            match build_session(env, path, &effective, true) {
-                Ok(session) => session,
-                Err(first_error) => {
-                    tracing::warn!(
-                        "{}; falling back to CPU ({first_error})",
-                        provider_fallback_warning(&effective.providers, &[CPU_PROVIDER.into()])
-                            .unwrap_or_else(|| "execution provider failed".into())
-                    );
-                    build_session(env, path, &effective, false)?
-                }
-            }
-        } else {
-            build_session(env, path, &effective, false)?
-        };
+        let (session, accelerators_active) =
+            load_session(env, path, &effective, use_accelerators, true)?;
 
         let input_names: Vec<String> = session
             .inputs()
@@ -294,10 +448,24 @@ impl OrtModel {
                 path.display()
             )));
         }
+        let pool = PoolState {
+            sessions: vec![PoolSlot {
+                session: Arc::new(Mutex::new(session)),
+                busy: false,
+            }],
+            loading: false,
+        };
         Ok(Self {
-            session: Mutex::new(session),
             input_names,
             output_names,
+            max_replicas,
+            spec: ReplicaSpec {
+                path: path.to_path_buf(),
+                options: effective,
+                use_accelerators: AtomicBool::new(accelerators_active),
+            },
+            pool: Mutex::new(pool),
+            pool_changed: Condvar::new(),
         })
     }
 
@@ -309,6 +477,101 @@ impl OrtModel {
     /// Names of the model outputs in declaration order.
     pub fn output_names(&self) -> &[String] {
         &self.output_names
+    }
+
+    /// Maximum number of ONNX Runtime sessions this model may create.
+    pub fn max_replicas(&self) -> usize {
+        self.max_replicas
+    }
+
+    /// Number of sessions currently loaded (grows lazily up to [`Self::max_replicas`]).
+    pub fn loaded_replicas(&self) -> usize {
+        self.pool.lock().sessions.len()
+    }
+
+    /// Per-session intra-op thread setting applied to every replica.
+    pub fn effective_threads(&self) -> Option<usize> {
+        self.spec.options.threads
+    }
+
+    fn build_replica(&self) -> Result<Session> {
+        let env = init_ort()?;
+        let use_accelerators = self.spec.use_accelerators.load(Ordering::SeqCst);
+        let (session, active) = load_session(
+            env,
+            &self.spec.path,
+            &self.spec.options,
+            use_accelerators,
+            false,
+        )?;
+        self.spec.use_accelerators.store(active, Ordering::SeqCst);
+        Ok(session)
+    }
+
+    fn with_session<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let mut f = Some(f);
+        let mut state = self.pool.lock();
+        loop {
+            let mut chosen = None;
+            for (index, slot) in state.sessions.iter_mut().enumerate() {
+                if !slot.busy {
+                    slot.busy = true;
+                    chosen = Some((index, Arc::clone(&slot.session)));
+                    break;
+                }
+            }
+            if let Some((index, session)) = chosen {
+                drop(state);
+                let lease = SlotLease { model: self, index };
+                let mut guard = session.lock();
+                let Some(run) = f.take() else {
+                    return Err(RembgError::Other(
+                        "internal error: session runner already consumed".into(),
+                    ));
+                };
+                let result = run(&mut guard);
+                drop(guard);
+                drop(lease);
+                return result;
+            }
+
+            if !state.loading && state.sessions.len() < self.max_replicas {
+                state.loading = true;
+                drop(state);
+                let build = self.build_replica();
+                let mut state = self.pool.lock();
+                state.loading = false;
+                match build {
+                    Ok(session) => {
+                        let slot = PoolSlot {
+                            session: Arc::new(Mutex::new(session)),
+                            busy: true,
+                        };
+                        let session = Arc::clone(&slot.session);
+                        state.sessions.push(slot);
+                        let index = state.sessions.len() - 1;
+                        self.pool_changed.notify_all();
+                        drop(state);
+                        let lease = SlotLease { model: self, index };
+                        let mut guard = session.lock();
+                        let Some(run) = f.take() else {
+                            return Err(RembgError::Other(
+                                "internal error: session runner already consumed".into(),
+                            ));
+                        };
+                        let result = run(&mut guard);
+                        drop(guard);
+                        drop(lease);
+                        return result;
+                    }
+                    Err(error) => {
+                        self.pool_changed.notify_all();
+                        return Err(error);
+                    }
+                }
+            }
+            self.pool_changed.wait(&mut state);
+        }
     }
 
     /// Run the model with a single f32 tensor on the first input and return the
@@ -354,15 +617,16 @@ impl OrtModel {
             tensors.push((name.to_string(), tensor));
         }
 
-        let mut session = self.session.lock();
-        let outputs = session.run(tensors).map_err(ort_error)?;
-        let mut result = Vec::with_capacity(outputs.len());
-        for index in 0..outputs.len() {
-            let value = &outputs[index];
-            let (shape, data) = value.try_extract_tensor::<f32>().map_err(ort_error)?;
-            result.push((shape.iter().copied().collect(), data.to_vec()));
-        }
-        Ok(result)
+        self.with_session(|session| {
+            let outputs = session.run(tensors).map_err(ort_error)?;
+            let mut result = Vec::with_capacity(outputs.len());
+            for index in 0..outputs.len() {
+                let value = &outputs[index];
+                let (shape, data) = value.try_extract_tensor::<f32>().map_err(ort_error)?;
+                result.push((shape.iter().copied().collect(), data.to_vec()));
+            }
+            Ok(result)
+        })
     }
 }
 

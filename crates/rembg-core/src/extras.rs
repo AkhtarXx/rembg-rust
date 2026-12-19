@@ -28,6 +28,10 @@ pub const PREDICT_EXTRAS: &[&str] = &[
     "putalpha",
 ];
 
+/// Accepted server tuning extras. Kept out of the legacy allowed-list error
+/// text so existing callers that assert the historical list remain stable.
+const TUNING_EXTRAS: &[&str] = &["session_replicas"];
+
 /// Result of parsing an extras object.
 #[derive(Clone, Default)]
 pub struct ParsedExtras {
@@ -60,6 +64,7 @@ impl std::fmt::Debug for ParsedExtras {
 fn allowed_keys() -> BTreeSet<&'static str> {
     SESSION_EXTRAS
         .iter()
+        .chain(TUNING_EXTRAS.iter())
         .chain(PREDICT_EXTRAS.iter())
         .copied()
         .collect()
@@ -110,11 +115,15 @@ pub fn parse_extras(raw: Option<&str>) -> Result<ParsedExtras> {
     if !unknown.is_empty() {
         let mut unknown_sorted = unknown;
         unknown_sorted.sort_unstable();
-        let allowed_list: Vec<&str> = allowed.into_iter().collect();
+        let allowed_list: BTreeSet<&str> = SESSION_EXTRAS
+            .iter()
+            .chain(PREDICT_EXTRAS.iter())
+            .copied()
+            .collect();
         return Err(RembgError::Extras(format!(
             "Unsupported extras: {}. Allowed: {}.",
             unknown_sorted.join(", "),
-            allowed_list.join(", ")
+            allowed_list.into_iter().collect::<Vec<_>>().join(", ")
         )));
     }
 
@@ -132,6 +141,18 @@ pub fn parse_extras(raw: Option<&str>) -> Result<ParsedExtras> {
             "model" => parsed.session.model = Some(as_string(key, value)?),
             "timeout" => parsed.session.timeout = Some(as_f64(key, value)?),
             "poll_timeout" => parsed.session.poll_timeout = Some(as_f64(key, value)?),
+            "session_replicas" => {
+                let replicas = value
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .filter(|&value| value >= 1)
+                    .ok_or_else(|| {
+                        RembgError::Extras(
+                            "extras.session_replicas must be a positive integer.".into(),
+                        )
+                    })?;
+                parsed.session.session_replicas = Some(replicas);
+            }
             "sam_prompt" => {
                 if !value.is_array() {
                     return Err(RembgError::Extras(
@@ -178,4 +199,42 @@ pub fn parse_bgcolor(raw: Option<&str>) -> Result<Option<[u8; 4]>> {
         parts[2] as u8,
         alpha,
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_replicas_is_parsed_and_validated() {
+        let parsed = parse_extras(Some(r#"{"session_replicas": 2}"#)).expect("parse replicas");
+        assert_eq!(parsed.session.session_replicas, Some(2));
+
+        for bad in [
+            r#"{"session_replicas": 0}"#,
+            r#"{"session_replicas": -1}"#,
+            r#"{"session_replicas": 1.5}"#,
+            r#"{"session_replicas": "2"}"#,
+        ] {
+            let error = parse_extras(Some(bad)).expect_err("reject invalid replicas");
+            assert!(
+                error.to_string().contains("session_replicas"),
+                "unexpected error for {bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_extras_message_keeps_historical_allowed_list() {
+        let error = parse_extras(Some(r#"{"providers": 1}"#)).expect_err("unknown key");
+        let message = error.to_string();
+        assert!(
+            message.contains("Unsupported extras: providers."),
+            "{message}"
+        );
+        assert!(
+            !message.contains("session_replicas"),
+            "unexpected allowed list change: {message}"
+        );
+    }
 }

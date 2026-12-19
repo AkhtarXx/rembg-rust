@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
@@ -21,11 +21,21 @@ use rembg_core::{
     ParsedExtras, RemoveOptions, VERSION, parse_bgcolor, parse_extras, remove_to_png,
 };
 use serde_json::json;
+use tokio::sync::oneshot;
+use tracing::Instrument;
 
 use crate::AppState;
 use crate::ssrf::{self, FetchError};
 
 const MAX_IMAGE_ERROR: &str = "Image exceeds maximum size.";
+const MAX_FORM_FIELDS_ERROR: &str = "Too many multipart form fields.";
+const MAX_FORM_OVERHEAD_ERROR: &str = "Form fields exceed maximum size.";
+const MAX_CLIENT_DETAIL_CHARS: usize = 128;
+
+/// Maximum number of multipart fields accepted in one upload request.
+const MAX_FORM_FIELDS: usize = 32;
+/// Maximum size of the `extras` form field (independent of total body size).
+const MAX_EXTRAS_FIELD_BYTES: usize = 256 * 1024;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -33,6 +43,17 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// the request body so clients that are still sending a chunked upload can
 /// receive the 413 response instead of a connection reset.
 const MAX_DRAIN_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct RequestId(String);
+
+fn request_id_from(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default()
+}
 
 /// `GET /healthz` — liveness probe with the crate version.
 pub async fn healthz() -> Json<serde_json::Value> {
@@ -45,12 +66,21 @@ pub async fn readyz() -> Json<serde_json::Value> {
 }
 
 /// Assign a unique `x-request-id` response header and log request completion.
-pub async fn request_id_middleware(request: Request, next: Next) -> Response {
+pub async fn request_id_middleware(mut request: Request, next: Next) -> Response {
     let request_id = format!("{:016x}", REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed));
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let started = Instant::now();
-    let mut response = next.run(request).await;
+    request
+        .extensions_mut()
+        .insert(RequestId(request_id.clone()));
+    let span = tracing::info_span!(
+        "request",
+        request_id = %request_id,
+        method = %method,
+        path = %path
+    );
+    let mut response = next.run(request).instrument(span).await;
     let status = response.status();
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -81,9 +111,10 @@ pub async fn request_id_middleware(request: Request, next: Next) -> Response {
 /// `GET /api/remove` — fetch an image from a validated URL and remove its
 /// background.
 pub async fn get_remove(State(state): State<AppState>, request: Request) -> Response {
+    let request_id = request_id_from(&request);
     let query = parse_query(request.uri().query());
 
-    let Some(url) = query.get("url").map(String::as_str) else {
+    let Some(url) = query.get("url").cloned() else {
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Missing required query parameter: url.",
@@ -95,78 +126,31 @@ pub async fn get_remove(State(state): State<AppState>, request: Request) -> Resp
         Err(response) => return response,
     };
 
-    let image = match ssrf::fetch_url(url, state.config.max_image_bytes).await {
-        Ok(bytes) => Bytes::from(bytes),
-        Err(error) => {
-            tracing::warn!(%error, "remote image fetch failed");
-            let status = fetch_error_status(&error);
-            return json_error(status, error.to_string());
-        }
-    };
-
-    process_image(&state, prepared, image).await
+    let state_for_task = state.clone();
+    let task_request_id = request_id.clone();
+    run_admitted(&state, &request_id, async move {
+        let image = match ssrf::fetch_url(&url, state_for_task.config.max_image_bytes).await {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(error) => {
+                tracing::warn!(
+                    request_id = %task_request_id,
+                    %error,
+                    "remote image fetch failed"
+                );
+                let status = fetch_error_status(&error);
+                return json_error(status, fetch_error_detail(&error));
+            }
+        };
+        process_image_inner(&state_for_task, prepared, image, &task_request_id).await
+    })
+    .await
 }
 
 /// `POST /api/remove` — parse a multipart upload and remove its background.
 pub async fn post_remove(State(state): State<AppState>, request: Request) -> Response {
+    let request_id = request_id_from(&request);
     let query = parse_query(request.uri().query());
     let headers = request.headers().clone();
-
-    let total_limit = state
-        .config
-        .max_image_bytes
-        .saturating_add(state.config.max_form_overhead_bytes);
-    let limit_u64 = u64::try_from(total_limit).unwrap_or(u64::MAX);
-
-    if let Some(content_length) = headers
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        && content_length > limit_u64
-    {
-        return too_large();
-    }
-
-    // Enforce the body limit while reading. Stopping immediately at the limit
-    // can reset the connection before a chunked client reads the 413, so a
-    // bounded remainder of the stream is drained before responding.
-    let mut body_stream = request.into_body().into_data_stream();
-    let mut collected = Vec::new();
-    let mut exceeded = false;
-    let mut drained = 0usize;
-
-    while let Some(chunk) = body_stream.next().await {
-        match chunk {
-            Ok(chunk) => {
-                if exceeded {
-                    drained = drained.saturating_add(chunk.len());
-                    if drained >= MAX_DRAIN_BYTES {
-                        break;
-                    }
-                } else if collected.len().saturating_add(chunk.len()) > total_limit {
-                    exceeded = true;
-                    collected.clear();
-                    drained = chunk.len();
-                } else {
-                    collected.extend_from_slice(&chunk);
-                }
-            }
-            Err(error) => {
-                if exceeded {
-                    break;
-                }
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("Failed to read request body: {error}"),
-                );
-            }
-        }
-    }
-
-    if exceeded {
-        return too_large();
-    }
-    let body_bytes = Bytes::from(collected);
 
     let Some(boundary) = headers
         .get(CONTENT_TYPE)
@@ -179,63 +163,235 @@ pub async fn post_remove(State(state): State<AppState>, request: Request) -> Res
         );
     };
 
-    let body_stream = stream::once(async move { Ok::<Bytes, io::Error>(body_bytes) });
-    let mut multipart = Multipart::new(body_stream, boundary);
+    let total_limit = state
+        .config
+        .max_image_bytes
+        .saturating_add(state.config.max_form_overhead_bytes);
+    let limit_u64 = u64::try_from(total_limit).unwrap_or(u64::MAX);
+    if let Some(content_length) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        && content_length > limit_u64
+    {
+        return too_large();
+    }
 
-    let mut fields: HashMap<String, String> = HashMap::new();
-    let mut file: Option<Bytes> = None;
-
-    loop {
-        let next_field = match multipart.next_field().await {
-            Ok(field) => field,
-            Err(error) => {
-                return json_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("Invalid multipart/form-data request: {error}"),
+    let body = request.into_body();
+    let state_for_task = state.clone();
+    let task_request_id = request_id.clone();
+    run_admitted(&state, &request_id, async move {
+        let multipart_result = tokio::time::timeout(
+            state_for_task.config.body_read_timeout,
+            read_multipart(&state_for_task, boundary, body, &task_request_id),
+        )
+        .await;
+        let (fields, file) = match multipart_result {
+            Ok(Ok(data)) => data,
+            Ok(Err(response)) => return response,
+            Err(_) => {
+                tracing::warn!(
+                    request_id = %task_request_id,
+                    "request body read timed out"
                 );
+                return json_error(StatusCode::REQUEST_TIMEOUT, "Request body read timed out.");
             }
         };
-        let Some(field) = next_field else {
-            break;
+
+        let prepared = match parse_params(&state_for_task, &query, Some(&fields)) {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
         };
 
+        process_image_inner(&state_for_task, prepared, file, &task_request_id).await
+    })
+    .await
+}
+
+/// Run an admitted request task while holding an in-flight permit for the
+/// entire lifetime of the task (including detached blocking work after a
+/// timeout). On timeout the client receives 504 immediately, while the permit
+/// stays held until the background task actually finishes.
+async fn run_admitted<F>(state: &AppState, request_id: &str, work: F) -> Response
+where
+    F: std::future::Future<Output = Response> + Send + 'static,
+{
+    let permit = match Arc::clone(&state.in_flight).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return busy_response(),
+    };
+    let timeout = state.config.request_timeout;
+    let (sender, receiver) = oneshot::channel();
+    let span = tracing::Span::current();
+    tokio::spawn(
+        async move {
+            let _permit = permit;
+            let response = work.await;
+            let _ = sender.send(response);
+        }
+        .instrument(span),
+    );
+
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => {
+            tracing::warn!(request_id = %request_id, "request task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "request failed")
+        }
+        Err(_) => {
+            tracing::warn!(request_id = %request_id, "request processing timed out");
+            json_error(StatusCode::GATEWAY_TIMEOUT, "Request timed out.")
+        }
+    }
+}
+
+fn multipart_error(error: multer::Error, exceeded: &AtomicBool, request_id: &str) -> Response {
+    if exceeded.load(Ordering::SeqCst) {
+        too_large()
+    } else {
+        tracing::warn!(request_id = %request_id, %error, "invalid multipart request");
+        json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid multipart/form-data request.",
+        )
+    }
+}
+
+/// Stream the multipart body directly into `multer`, enforcing the total body
+/// limit, bounded draining, per-field and aggregate form overhead limits, the
+/// extras field size cap and the field count cap without double buffering.
+async fn read_multipart(
+    state: &AppState,
+    boundary: String,
+    body: Body,
+    request_id: &str,
+) -> Result<(HashMap<String, String>, Bytes), Response> {
+    let total_limit = state
+        .config
+        .max_image_bytes
+        .saturating_add(state.config.max_form_overhead_bytes);
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_for_stream = Arc::clone(&exceeded);
+    let mapped = body
+        .into_data_stream()
+        .map(|result| result.map_err(io::Error::other))
+        .boxed();
+    let limited = stream::unfold(
+        (mapped, 0usize, false),
+        move |(mut inner, mut seen, mut finished)| {
+            let exceeded = Arc::clone(&exceeded_for_stream);
+            async move {
+                if finished {
+                    return None;
+                }
+                match inner.next().await {
+                    None => None,
+                    Some(Err(error)) => {
+                        finished = true;
+                        Some((Err(error), (inner, seen, finished)))
+                    }
+                    Some(Ok(chunk)) => {
+                        let next_seen = seen.saturating_add(chunk.len());
+                        if next_seen <= total_limit {
+                            seen = next_seen;
+                            return Some((Ok(chunk), (inner, seen, finished)));
+                        }
+                        exceeded.store(true, Ordering::SeqCst);
+                        // Stop immediately when the crossing chunk already
+                        // exceeds the drain budget instead of waiting for
+                        // another chunk to arrive.
+                        let mut drained = chunk.len();
+                        while drained < MAX_DRAIN_BYTES {
+                            match inner.next().await {
+                                Some(Ok(extra)) => {
+                                    drained = drained.saturating_add(extra.len());
+                                }
+                                Some(Err(_)) | None => break,
+                            }
+                        }
+                        finished = true;
+                        Some((
+                            Err(io::Error::other("request body exceeds maximum size")),
+                            (inner, seen, finished),
+                        ))
+                    }
+                }
+            }
+        },
+    );
+
+    let mut multipart = Multipart::new(limited, boundary);
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut file: Option<Bytes> = None;
+    let mut field_count = 0usize;
+    let mut overhead_bytes = 0usize;
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => return Err(multipart_error(error, &exceeded, request_id)),
+        };
+        field_count += 1;
+        if field_count > MAX_FORM_FIELDS {
+            return Err(json_error(StatusCode::BAD_REQUEST, MAX_FORM_FIELDS_ERROR));
+        }
         let field_name = field.name().map(ToOwned::to_owned);
         match field_name.as_deref() {
             Some("file") => {
-                let bytes = match field.bytes().await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return json_error(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            format!("Invalid multipart/form-data request: {error}"),
-                        );
+                let mut field = field;
+                let mut bytes = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len())
+                                > state.config.max_image_bytes
+                            {
+                                return Err(too_large());
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            return Err(multipart_error(error, &exceeded, request_id));
+                        }
                     }
-                };
-                if bytes.len() > state.config.max_image_bytes {
-                    return too_large();
                 }
-                file = Some(bytes);
+                file = Some(Bytes::from(bytes));
             }
-            Some(name) => {
-                let bytes = match field.bytes().await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return json_error(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            format!("Invalid multipart/form-data request: {error}"),
-                        );
+            name => {
+                let label = name.unwrap_or("");
+                let is_extras = label == "extras";
+                overhead_bytes = overhead_bytes.saturating_add(label.len());
+                if overhead_bytes > state.config.max_form_overhead_bytes {
+                    return Err(form_overhead_too_large());
+                }
+                let mut field = field;
+                let mut bytes = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            overhead_bytes = overhead_bytes.saturating_add(chunk.len());
+                            if overhead_bytes > state.config.max_form_overhead_bytes {
+                                return Err(form_overhead_too_large());
+                            }
+                            if is_extras
+                                && bytes.len().saturating_add(chunk.len()) > MAX_EXTRAS_FIELD_BYTES
+                            {
+                                return Err(form_overhead_too_large());
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            return Err(multipart_error(error, &exceeded, request_id));
+                        }
                     }
-                };
-                fields.insert(
-                    name.to_owned(),
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                );
-            }
-            None => {
-                if let Err(error) = field.bytes().await {
-                    return json_error(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        format!("Invalid multipart/form-data request: {error}"),
+                }
+                if let Some(name) = name {
+                    fields.insert(
+                        name.to_owned(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
                     );
                 }
             }
@@ -243,18 +399,12 @@ pub async fn post_remove(State(state): State<AppState>, request: Request) -> Res
     }
 
     let Some(file) = file else {
-        return json_error(
+        return Err(json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Missing required multipart field: file.",
-        );
+        ));
     };
-
-    let prepared = match parse_params(&state, &query, Some(&fields)) {
-        Ok(prepared) => prepared,
-        Err(response) => return response,
-    };
-
-    process_image(&state, prepared, file).await
+    Ok((fields, file))
 }
 
 /// Parsed and validated request parameters, ready to be used for one
@@ -342,6 +492,9 @@ fn parse_params(
     if session_options.threads.is_none() {
         session_options.threads = state.config.threads;
     }
+    if session_options.session_replicas.is_none() {
+        session_options.session_replicas = state.config.session_replicas;
+    }
 
     let remove_options = RemoveOptions {
         alpha_matting,
@@ -392,30 +545,11 @@ fn parse_u8_param(name: &str, raw: Option<&str>, default: u8) -> Result<u8, Stri
     Ok(value as u8)
 }
 
-async fn process_image(state: &AppState, prepared: PreparedRequest, image: Bytes) -> Response {
-    let _permit = match Arc::clone(&state.in_flight).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return busy_response(),
-    };
-
-    match tokio::time::timeout(
-        state.config.request_timeout,
-        process_image_inner(state, prepared, image),
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(_) => {
-            tracing::warn!("request processing timed out");
-            json_error(StatusCode::GATEWAY_TIMEOUT, "Request timed out.")
-        }
-    }
-}
-
 async fn process_image_inner(
     state: &AppState,
     prepared: PreparedRequest,
     image: Bytes,
+    request_id: &str,
 ) -> Response {
     // Decode and validate the image before touching the session cache so a
     // malformed upload cannot trigger a model download or session build.
@@ -427,14 +561,12 @@ async fn process_image_inner(
     {
         Ok(Ok(image)) => image,
         Ok(Err(error)) => {
-            tracing::warn!(%error, "image decode failed");
+            tracing::warn!(request_id = %request_id, %error, "image decode failed");
             return error_response(&error);
         }
         Err(error) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Image decoding task failed: {error}"),
-            );
+            tracing::warn!(request_id = %request_id, %error, "image decoding task failed");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "request failed");
         }
     };
 
@@ -449,7 +581,7 @@ async fn process_image_inner(
     {
         Ok(session) => session,
         Err(error) => {
-            tracing::warn!(%error, "session creation failed");
+            tracing::warn!(request_id = %request_id, %error, "session creation failed");
             return error_response(&error);
         }
     };
@@ -462,13 +594,13 @@ async fn process_image_inner(
     match result {
         Ok(Ok(bytes)) => png_response(bytes),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "background removal failed");
+            tracing::warn!(request_id = %request_id, %error, "background removal failed");
             error_response(&error)
         }
-        Err(error) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Image processing task failed: {error}"),
-        ),
+        Err(error) => {
+            tracing::warn!(request_id = %request_id, %error, "image processing task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "request failed")
+        }
     }
 }
 
@@ -482,6 +614,10 @@ fn png_response(bytes: Vec<u8>) -> Response {
 
 fn too_large() -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, MAX_IMAGE_ERROR).into_response()
+}
+
+fn form_overhead_too_large() -> Response {
+    json_error(StatusCode::PAYLOAD_TOO_LARGE, MAX_FORM_OVERHEAD_ERROR)
 }
 
 fn busy_response() -> Response {
@@ -500,6 +636,16 @@ fn fetch_error_status(error: &FetchError) -> StatusCode {
         | FetchError::TooManyRedirects
         | FetchError::RedirectWithoutLocation => StatusCode::BAD_REQUEST,
         FetchError::Http(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn fetch_error_detail(error: &FetchError) -> String {
+    match error {
+        FetchError::InvalidUrl(message) | FetchError::Blocked(message) => message.clone(),
+        FetchError::TooLarge => MAX_IMAGE_ERROR.to_owned(),
+        FetchError::TooManyRedirects => "Too many redirects.".to_owned(),
+        FetchError::RedirectWithoutLocation => "Redirect without Location header.".to_owned(),
+        FetchError::Http(_) => "Failed to fetch remote image.".to_owned(),
     }
 }
 
@@ -532,13 +678,40 @@ fn error_response(error: &RembgError) -> Response {
     response
 }
 
+fn truncate_client_detail(detail: &str) -> String {
+    if detail.chars().count() <= MAX_CLIENT_DETAIL_CHARS {
+        return detail.to_owned();
+    }
+    let mut truncated: String = detail
+        .chars()
+        .take(MAX_CLIENT_DETAIL_CHARS.saturating_sub(3))
+        .collect();
+    truncated.push_str("...");
+    truncated
+}
+
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
-    (status, Json(json!({ "detail": detail.into() }))).into_response()
+    let detail = truncate_client_detail(&detail.into());
+    (status, Json(json!({ "detail": detail }))).into_response()
 }
 
 fn rembg_error_detail(error: &RembgError) -> String {
-    match error {
-        RembgError::InvalidInput(message) | RembgError::Extras(message) => message.clone(),
-        other => other.to_string(),
-    }
+    let detail = match error {
+        RembgError::InvalidInput(message)
+        | RembgError::Extras(message)
+        | RembgError::InvalidPrompt(message)
+        | RembgError::MissingApiKey(message)
+        | RembgError::UnsupportedModel(message) => message.clone(),
+        RembgError::ModelPathRequired => "model_path is required".to_owned(),
+        RembgError::ModelPathOutside(_) => {
+            "model_path must be inside the model directory".to_owned()
+        }
+        RembgError::Image(_) => "Invalid image data.".to_owned(),
+        RembgError::Matting(_) => "model processing failed".to_owned(),
+        RembgError::Other(message) if message == crate::cache::BUILD_QUEUE_FULL => {
+            crate::cache::BUILD_QUEUE_FULL.to_owned()
+        }
+        _ => "internal server error".to_owned(),
+    };
+    truncate_client_detail(&detail)
 }

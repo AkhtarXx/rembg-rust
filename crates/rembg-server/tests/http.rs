@@ -686,7 +686,7 @@ async fn upload_within_limit_is_accepted() {
     let (factory, trait_factory) = recording_factory();
     let config = ServerConfig {
         max_image_bytes: 1024,
-        max_form_overhead_bytes: 0,
+        max_form_overhead_bytes: 1024,
         ..ServerConfig::default()
     };
     let (base, handle) = spawn_server(config, trait_factory).await;
@@ -800,7 +800,7 @@ async fn oversized_streamed_upload_is_rejected() {
 async fn body_limit_is_inclusive_at_the_boundary() {
     let png = tiny_png();
     let client = client();
-    let body = raw_multipart_body("limit", &[("model", "u2net")], Some(("a.png", &png)));
+    let body = raw_multipart_body("limit", &[], Some(("a.png", &png)));
     let limit = body.len();
     let config = ServerConfig {
         max_image_bytes: limit,
@@ -811,7 +811,10 @@ async fn body_limit_is_inclusive_at_the_boundary() {
     let (base, handle) = spawn_server(config, trait_factory).await;
 
     let response = client
-        .post(format!("{base}/api/remove"))
+        .post(url_with_query(
+            &format!("{base}/api/remove"),
+            &[("model", "u2net")],
+        ))
         .header("content-type", "multipart/form-data; boundary=limit")
         .body(body.clone())
         .send()
@@ -821,11 +824,14 @@ async fn body_limit_is_inclusive_at_the_boundary() {
     assert_eq!(factory.created().len(), 1);
 
     // One byte over the limit is rejected before the model is built.
-    let mut over = raw_multipart_body("limit", &[("model", "u2netp")], Some(("a.png", &png)));
+    let mut over = raw_multipart_body("limit", &[], Some(("a.png", &png)));
     over.extend_from_slice(b" ");
     assert!(over.len() > limit);
     let response = client
-        .post(format!("{base}/api/remove"))
+        .post(url_with_query(
+            &format!("{base}/api/remove"),
+            &[("model", "u2netp")],
+        ))
         .header("content-type", "multipart/form-data; boundary=limit")
         .body(over)
         .send()
@@ -1635,6 +1641,338 @@ async fn full_pending_build_queue_returns_503() {
     blocking.release();
     let first_response = first.await.unwrap();
     assert_eq!(first_response.status().as_u16(), 200);
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 hardening: admission permits, timeouts, multipart limits, sanitization
+// ---------------------------------------------------------------------------
+
+struct FailingFactory {
+    kind: &'static str,
+}
+
+impl SessionFactory for FailingFactory {
+    fn create(&self, _model: &str, _options: &SessionOptions) -> Result<BoxSession> {
+        match self.kind {
+            "io" => Err(RembgError::Io(std::io::Error::other(
+                "secret path C:\\models\\private.onnx",
+            ))),
+            "download" => Err(RembgError::Download(
+                "https://internal.example/secret".into(),
+            )),
+            "ort" => Err(RembgError::Ort(
+                "secret ort failure /tmp/private/model.onnx".into(),
+            )),
+            "remote" => Err(RembgError::Remote("upstream body secret".into())),
+            "http" => Err(RembgError::Http("https://upstream.example/secret".into())),
+            "matting" => Err(RembgError::Matting("secret matting".into())),
+            "other" => Err(RembgError::Other("secret other".into())),
+            "image" => Err(RembgError::Image(image::ImageError::IoError(
+                std::io::Error::other("secret image"),
+            ))),
+            "long_input" => Err(RembgError::InvalidInput(format!(
+                "prefix {}",
+                "x".repeat(500)
+            ))),
+            _ => Err(RembgError::Other("secret unknown".into())),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_work_keeps_admission_permit_until_blocking_finishes() {
+    let png = tiny_png();
+    let client = client();
+    let blocking = Arc::new(BlockingFactory::new());
+    let trait_factory: Arc<dyn SessionFactory> = blocking.clone();
+    let config = ServerConfig {
+        max_in_flight: 1,
+        request_timeout: Duration::from_millis(100),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let first = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(first.status().as_u16(), 504);
+    wait_until("first request entered factory", || blocking.started()).await;
+
+    // The timed-out request's blocking build is still running, so its permit
+    // must still be held and the next request must be rejected as busy.
+    let second = post(&client, &base, &png, "u2netp", &[]).await;
+    assert_eq!(second.status().as_u16(), 503);
+    assert_eq!(
+        second
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(json_detail(second).await, "Server is busy");
+    assert_eq!(blocking.calls(), 1);
+
+    blocking.release();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = post(&client, &base, &png, "u2net", &[]).await;
+        let status = response.status().as_u16();
+        if status != 503 {
+            assert_eq!(status, 200);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "admission permit was not released after blocking work finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_permit_covers_slow_upload_body_read() {
+    let png = tiny_png();
+    let client = client();
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        max_in_flight: 1,
+        body_read_timeout: Duration::from_millis(300),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let addr = base.strip_prefix("http://").unwrap().to_owned();
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /api/remove HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary=x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // Give the server time to admit the request and start waiting on the body.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let response = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(response.status().as_u16(), 503);
+    assert_eq!(json_detail(response).await, "Server is busy");
+    assert!(factory.created().is_empty());
+
+    drop(stream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = post(&client, &base, &png, "u2net", &[]).await;
+        let status = response.status().as_u16();
+        if status != 503 {
+            assert_eq!(status, 200);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow upload did not release its admission permit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_chunked_body_returns_408_after_body_read_timeout() {
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        body_read_timeout: Duration::from_millis(100),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let addr = base.strip_prefix("http://").unwrap().to_owned();
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /api/remove HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary=x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+
+    let mut response = Vec::new();
+    let read =
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    assert!(
+        read.is_ok(),
+        "timed out waiting for body-read timeout response"
+    );
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 408") || text.starts_with("HTTP/1.0 408"),
+        "unexpected response: {text}"
+    );
+    assert!(
+        text.contains("Request body read timed out."),
+        "unexpected response: {text}"
+    );
+    assert!(factory.created().is_empty());
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_extras_overhead_and_field_count_limits_are_enforced() {
+    let png = tiny_png();
+    let client = client();
+
+    // Oversized extras field (> 256 KiB) with default aggregate overhead.
+    {
+        let (factory, trait_factory) = recording_factory();
+        let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+        let big_extras = format!("{{\"api_key\":\"{}\"}}", "x".repeat(300 * 1024));
+        let response = post_form(
+            &client,
+            &base,
+            &[("model", "u2net"), ("extras", big_extras.as_str())],
+            Some(("a.png", &png)),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 413);
+        assert!(!json_detail(response).await.is_empty());
+        assert!(factory.created().is_empty());
+        handle.abort();
+    }
+
+    // Independent non-file form field overhead cap.
+    {
+        let (factory, trait_factory) = recording_factory();
+        let config = ServerConfig {
+            max_image_bytes: 64 * 1024,
+            max_form_overhead_bytes: 64,
+            ..ServerConfig::default()
+        };
+        let (base, handle) = spawn_server(config, trait_factory).await;
+        let large_value = "x".repeat(200);
+        let response = post_form(
+            &client,
+            &base,
+            &[("model", "u2net"), ("a", large_value.as_str())],
+            Some(("a.png", &png)),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 413);
+        assert!(!json_detail(response).await.is_empty());
+        assert!(factory.created().is_empty());
+        handle.abort();
+    }
+
+    // Field count cap (32 fields max, including the file field).
+    {
+        let (factory, trait_factory) = recording_factory();
+        let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+        let mut form = reqwest::multipart::Form::new();
+        for index in 0..33 {
+            form = form.text(format!("f{index}"), "1".to_owned());
+        }
+        form = form.part(
+            "file",
+            reqwest::multipart::Part::bytes(png.clone())
+                .file_name("a.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+        let response = client
+            .post(format!("{base}/api/remove"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        assert!(!json_detail(response).await.is_empty());
+        assert!(factory.created().is_empty());
+        handle.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_replicas_config_and_extras_reach_factory_and_cache() {
+    let png = tiny_png();
+    let client = client();
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        session_replicas: Some(2),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+
+    let response = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let created = factory.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].options.session_replicas, Some(2));
+
+    // Extras override the server config and produce a distinct cache key.
+    let extras = json!({ "session_replicas": 3 }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "u2net",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let created = factory.created();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[1].options.session_replicas, Some(3));
+
+    // Invalid extras value is rejected as a client error.
+    for bad in ["0", "-1", "\"two\"", "1.5"] {
+        let extras = format!("{{\"session_replicas\": {bad}}}");
+        let response = post(
+            &client,
+            &base,
+            &png,
+            "u2net",
+            &[("extras", extras.as_str())],
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 400, "extras {extras}");
+    }
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_errors_are_sanitized_and_client_details_are_truncated() {
+    let png = tiny_png();
+    let client = client();
+    let cases: &[(&str, u16, &str)] = &[
+        ("io", 500, "internal server error"),
+        ("download", 500, "internal server error"),
+        ("ort", 500, "internal server error"),
+        ("remote", 500, "internal server error"),
+        ("http", 500, "internal server error"),
+        ("matting", 500, "model processing failed"),
+        ("other", 500, "internal server error"),
+        ("image", 400, "Invalid image data."),
+    ];
+    for (kind, status, expected) in cases {
+        let factory: Arc<dyn SessionFactory> = Arc::new(FailingFactory { kind });
+        let (base, handle) = spawn_server(ServerConfig::default(), factory).await;
+        let response = post(&client, &base, &png, "u2net", &[]).await;
+        assert_eq!(response.status().as_u16(), *status, "kind {kind}");
+        let detail = json_detail(response).await;
+        assert_eq!(&detail, expected, "kind {kind}");
+        assert!(!detail.contains("secret"), "leak for {kind}: {detail}");
+        assert!(
+            !detail.contains("https://") && !detail.contains("C:\\"),
+            "leak for {kind}: {detail}"
+        );
+        handle.abort();
+    }
+
+    let factory: Arc<dyn SessionFactory> = Arc::new(FailingFactory { kind: "long_input" });
+    let (base, handle) = spawn_server(ServerConfig::default(), factory).await;
+    let response = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(response.status().as_u16(), 400);
+    let detail = json_detail(response).await;
+    assert!(
+        detail.chars().count() <= 128,
+        "detail too long: {} chars",
+        detail.chars().count()
+    );
+    assert!(detail.starts_with("prefix"), "detail: {detail}");
     handle.abort();
 }
 

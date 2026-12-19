@@ -12,6 +12,7 @@ use rembg_core::session::{BoxSession, SessionFactory, SessionOptions};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 /// Error detail returned when the pending-build queue is full.
 pub const BUILD_QUEUE_FULL: &str = "session build queue is full";
@@ -26,6 +27,7 @@ pub enum BuildErrorKind {
     MissingApiKey,
     InvalidPrompt,
     Extras,
+    Image,
     Other,
 }
 
@@ -50,6 +52,7 @@ impl BuildError {
             RembgError::MissingApiKey(_) => BuildErrorKind::MissingApiKey,
             RembgError::InvalidPrompt(_) => BuildErrorKind::InvalidPrompt,
             RembgError::Extras(_) => BuildErrorKind::Extras,
+            RembgError::Image(_) => BuildErrorKind::Image,
             _ => BuildErrorKind::Other,
         };
         let message = match error {
@@ -60,6 +63,7 @@ impl BuildError {
             | RembgError::Extras(message) => message.clone(),
             RembgError::ModelPathRequired => "model_path is required".to_owned(),
             RembgError::ModelPathOutside(path) => path.to_string_lossy().into_owned(),
+            RembgError::Image(_) => "Invalid image data.".to_owned(),
             other => other.to_string(),
         };
         Self { kind, message }
@@ -83,6 +87,7 @@ impl BuildError {
             BuildErrorKind::MissingApiKey => RembgError::MissingApiKey(self.message.clone()),
             BuildErrorKind::InvalidPrompt => RembgError::InvalidPrompt(self.message.clone()),
             BuildErrorKind::Extras => RembgError::Extras(self.message.clone()),
+            BuildErrorKind::Image => RembgError::InvalidInput(self.message.clone()),
             BuildErrorKind::Other => RembgError::Other(self.message.clone()),
         }
     }
@@ -141,6 +146,7 @@ fn options_value(options: &SessionOptions) -> Value {
         "providers": &options.providers,
         "sam_model": &options.sam_model,
         "sam_quant": options.sam_quant,
+        "session_replicas": options.session_replicas,
         "threads": options.threads,
         "timeout": options.timeout.map(json_number),
     })
@@ -295,7 +301,23 @@ impl SessionCache {
         model: String,
         options: SessionOptions,
     ) -> Result<BoxSession> {
-        let key = CacheKey::new(&model, &options);
+        // Custom model paths are canonicalized with a filesystem call. Keep
+        // that blocking work off async worker threads for request paths.
+        let key = if rembg_core::session::cache_key_needs_blocking(&model, &options) {
+            let key_model = model.clone();
+            let key_options = options.clone();
+            match tokio::task::spawn_blocking(move || CacheKey::new(&key_model, &key_options)).await
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    return Err(RembgError::Other(format!(
+                        "cache key computation task failed: {error}"
+                    )));
+                }
+            }
+        } else {
+            CacheKey::new(&model, &options)
+        };
 
         enum Action {
             Ready(BoxSession),
@@ -321,14 +343,18 @@ impl SessionCache {
                 // The build runs in a detached task so dropping or cancelling
                 // any caller (including the owner) cannot strand waiters or
                 // leak a pending entry.
-                let handle = tokio::spawn(run_build(
-                    Arc::clone(self),
-                    key.clone(),
-                    factory,
-                    model,
-                    options,
-                    sender,
-                ));
+                let build_span = tracing::Span::current();
+                let handle = tokio::spawn(
+                    run_build(
+                        Arc::clone(self),
+                        key.clone(),
+                        factory,
+                        model,
+                        options,
+                        sender,
+                    )
+                    .instrument(build_span),
+                );
                 Action::Owner(handle)
             }
         };
@@ -437,7 +463,12 @@ async fn run_build(
 
     tracing::debug!(model = %model, "building session");
     let log_model = model.clone();
-    let build_result = tokio::task::spawn_blocking(move || factory.create(&model, &options)).await;
+    let build_result = tokio::task::spawn_blocking(move || {
+        rembg_core::onnx::with_replica_override(options.session_replicas, || {
+            factory.create(&model, &options)
+        })
+    })
+    .await;
     drop(permit);
 
     let result = match build_result {

@@ -1,8 +1,11 @@
 //! Feature-independent provider selection checks using the tiny ONNX fixture.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
 
-use rembg_core::onnx::{OrtLoadOptions, OrtModel};
+use rembg_core::onnx::{
+    OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads, with_replica_override,
+};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,4 +51,106 @@ fn explicit_cpu_with_uncompiled_accelerator_falls_back_to_cpu() {
     // with the feature compiled it still loads either the accelerator or CPU.
     let model = load_with(&["CUDAExecutionProvider", "CPUExecutionProvider"]);
     assert!(!model.input_names().is_empty());
+}
+
+#[test]
+fn default_replica_policy_is_memory_and_cpu_aware() {
+    let small = 16 * 1024 * 1024;
+    let medium = 120 * 1024 * 1024;
+    let large = 400 * 1024 * 1024;
+
+    assert_eq!(default_replica_count(small, 1), 1);
+    assert_eq!(default_replica_count(small, 2), 2);
+    assert_eq!(default_replica_count(small, 8), 4);
+    assert_eq!(default_replica_count(medium, 1), 1);
+    assert_eq!(default_replica_count(medium, 2), 2);
+    assert_eq!(default_replica_count(medium, 8), 2);
+    assert_eq!(default_replica_count(large, 8), 1);
+    assert_eq!(default_replica_count(large, 1), 1);
+}
+
+#[test]
+fn replica_thread_budget_avoids_oversubscription_and_respects_explicit_threads() {
+    assert_eq!(replica_intra_threads(None, 1, 8), None);
+    assert_eq!(replica_intra_threads(None, 2, 8), Some(4));
+    assert_eq!(replica_intra_threads(None, 4, 8), Some(2));
+    assert_eq!(replica_intra_threads(None, 3, 2), Some(1));
+    assert_eq!(replica_intra_threads(None, 4, 4), Some(1));
+    assert_eq!(replica_intra_threads(Some(3), 4, 8), Some(3));
+    assert_eq!(replica_intra_threads(Some(1), 1, 8), Some(1));
+}
+
+fn deterministic_input() -> (Vec<i64>, Vec<f32>) {
+    let shape = vec![1, 3, 320, 320];
+    let count = 3 * 320 * 320;
+    let data = (0..count)
+        .map(|index| ((index % 17) as f32 - 8.0) / 16.0)
+        .collect();
+    (shape, data)
+}
+
+#[test]
+fn explicit_replicas_are_lazy_and_concurrent_outputs_match() {
+    let options = OrtLoadOptions {
+        threads: Some(1),
+        providers: vec!["CPUExecutionProvider".to_owned()],
+    };
+    let model = Arc::new(
+        OrtModel::load_with_replicas(&fixture("onnx/tiny_u2net.onnx"), &options, Some(3))
+            .expect("load tiny model with replicas"),
+    );
+    assert_eq!(model.max_replicas(), 3);
+    assert_eq!(model.loaded_replicas(), 1);
+    assert_eq!(model.effective_threads(), Some(1));
+
+    let (shape, data) = deterministic_input();
+    let (expected_shape, expected) = model
+        .run(shape.clone(), data.clone())
+        .expect("baseline run");
+    assert_eq!(model.loaded_replicas(), 1);
+
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let model = Arc::clone(&model);
+        let barrier = Arc::clone(&barrier);
+        let shape = shape.clone();
+        let data = data.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut last = None;
+            for _ in 0..8 {
+                let output = model
+                    .run(shape.clone(), data.clone())
+                    .expect("concurrent run");
+                if let Some((ref prev_shape, ref prev)) = last {
+                    assert_eq!(prev_shape, &output.0);
+                    assert_eq!(prev, &output.1);
+                }
+                last = Some(output);
+            }
+            last.expect("at least one run")
+        }));
+    }
+    for handle in handles {
+        let (actual_shape, actual) = handle.join().expect("worker thread");
+        assert_eq!(actual_shape, expected_shape);
+        assert_eq!(actual, expected);
+    }
+    assert!(model.loaded_replicas() >= 2);
+    assert!(model.loaded_replicas() <= 3);
+}
+
+#[test]
+fn scoped_replica_override_applies_to_standard_load() {
+    let options = OrtLoadOptions {
+        threads: Some(1),
+        providers: vec!["CPUExecutionProvider".to_owned()],
+    };
+    let model = with_replica_override(Some(2), || {
+        OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model")
+    });
+    assert_eq!(model.max_replicas(), 2);
+    assert_eq!(model.loaded_replicas(), 1);
 }
