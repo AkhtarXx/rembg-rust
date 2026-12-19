@@ -58,6 +58,16 @@ fn parse_threads(raw: &str) -> Result<usize, String> {
     Ok(value)
 }
 
+fn parse_session_replicas(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| "must be a positive integer".to_string())?;
+    if value < 1 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
 /// Options parsed by `clap` for the `s` subcommand.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 #[command(disable_help_flag = true)]
@@ -82,6 +92,10 @@ pub struct SArgs {
     /// number of inference worker threads
     #[arg(short = 't', long = "threads", value_parser = parse_threads)]
     pub threads: Option<usize>,
+
+    /// maximum number of ONNX session replicas per loaded model (default: automatic)
+    #[arg(long = "session-replicas", value_parser = parse_session_replicas)]
+    pub session_replicas: Option<usize>,
 
     /// disable the browser UI (reduces idle CPU usage)
     #[arg(long = "no-ui")]
@@ -121,6 +135,7 @@ pub fn server_config(args: &SArgs) -> ServerConfig {
         allow_remote_models: args.allow_remote_models,
         max_sessions: args.max_sessions,
         threads: args.threads,
+        session_replicas: args.session_replicas,
         enable_ui: !args.no_ui,
         ..ServerConfig::default()
     }
@@ -156,6 +171,9 @@ pub fn run(args: SArgs) -> Result<(), CliFailure> {
     }
     if args.threads.is_some_and(|threads| threads < 1) {
         return Err(CliFailure::new(2, "--threads must be at least 1."));
+    }
+    if args.session_replicas.is_some_and(|replicas| replicas < 1) {
+        return Err(CliFailure::new(2, "--session-replicas must be at least 1."));
     }
 
     init_tracing(&args.log_level);
@@ -228,6 +246,7 @@ mod tests {
             host: "0.0.0.0".to_string(),
             log_level: "info".to_string(),
             threads: None,
+            session_replicas: None,
             no_ui: false,
             allow_remote_models: false,
             max_sessions: 8,
@@ -242,6 +261,7 @@ mod tests {
         assert_eq!(args.host, "0.0.0.0");
         assert_eq!(args.log_level, "info");
         assert_eq!(args.threads, None);
+        assert_eq!(args.session_replicas, None);
         assert!(!args.no_ui);
         assert!(!args.allow_remote_models);
         assert_eq!(args.max_sessions, 8);
@@ -260,6 +280,8 @@ mod tests {
             "debug",
             "-t",
             "4",
+            "--session-replicas",
+            "2",
             "--no-ui",
             "--allow-remote-models",
             "--max-sessions",
@@ -270,6 +292,7 @@ mod tests {
         assert_eq!(args.port, 8080);
         assert_eq!(args.log_level, "debug");
         assert_eq!(args.threads, Some(4));
+        assert_eq!(args.session_replicas, Some(2));
         assert!(args.no_ui);
         assert!(args.allow_remote_models);
         assert_eq!(args.max_sessions, 2);
@@ -330,11 +353,21 @@ mod tests {
     }
 
     #[test]
+    fn session_replicas_must_be_at_least_one() {
+        for raw in ["0", "abc"] {
+            let error = parse_s(&["rembg", "s", "--session-replicas", raw])
+                .expect_err("session replicas rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
     fn server_config_maps_flags() {
         let defaults = server_config(&default_args());
         assert!(!defaults.allow_remote_models);
         assert_eq!(defaults.max_sessions, 8);
         assert_eq!(defaults.threads, None);
+        assert_eq!(defaults.session_replicas, None);
         assert!(defaults.enable_ui);
         assert_eq!(
             defaults.max_image_bytes,
@@ -349,11 +382,13 @@ mod tests {
         args.allow_remote_models = true;
         args.max_sessions = 3;
         args.threads = Some(6);
+        args.session_replicas = Some(2);
         args.no_ui = true;
         let config = server_config(&args);
         assert!(config.allow_remote_models);
         assert_eq!(config.max_sessions, 3);
         assert_eq!(config.threads, Some(6));
+        assert_eq!(config.session_replicas, Some(2));
         assert!(!config.enable_ui);
     }
 
@@ -387,5 +422,14 @@ mod tests {
         let failure = run(args).expect_err("zero threads rejected");
         assert_eq!(failure.code, 2);
         assert!(failure.message.contains("threads"));
+    }
+
+    #[test]
+    fn run_rejects_zero_session_replicas_before_starting_server() {
+        let mut args = default_args();
+        args.session_replicas = Some(0);
+        let failure = run(args).expect_err("zero session replicas rejected");
+        assert_eq!(failure.code, 2);
+        assert!(failure.message.contains("session-replicas"));
     }
 }

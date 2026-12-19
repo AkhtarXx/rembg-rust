@@ -7,7 +7,7 @@ use image::DynamicImage;
 use rembg_core::{
     BoxSession, Mask, PredictOptions, RembgError, Result, Session, SessionFactory, SessionOptions,
 };
-use rembg_server::cache::{SessionCache, cache_key};
+use rembg_server::cache::{BuildError, BuildErrorKind, SessionCache, cache_key};
 use tokio::time::timeout;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,6 +127,9 @@ impl SessionFactory for SlowBuilder {
                 "prompt" => Err(RembgError::InvalidPrompt("bad prompt".to_owned())),
                 "unsupported" => Err(RembgError::UnsupportedModel("nope".to_owned())),
                 "input" => Err(RembgError::InvalidInput("bad input".to_owned())),
+                "image" => Err(RembgError::Image(image::ImageError::IoError(
+                    std::io::Error::other("bad image"),
+                ))),
                 _ => Err(RembgError::Other("build failed".to_owned())),
             };
         }
@@ -236,6 +239,44 @@ fn cache_key_normalizes_irrelevant_options_per_model() {
     );
     assert_ne!(base_key, threads);
 
+    let replicas = cache_key(
+        "u2net",
+        &SessionOptions {
+            session_replicas: Some(2),
+            ..SessionOptions::default()
+        },
+    );
+    let other_replicas = cache_key(
+        "u2net",
+        &SessionOptions {
+            session_replicas: Some(3),
+            ..SessionOptions::default()
+        },
+    );
+    assert_ne!(base_key, replicas);
+    assert_ne!(replicas, other_replicas);
+    assert_eq!(
+        replicas,
+        cache_key(
+            "u2net",
+            &SessionOptions {
+                session_replicas: Some(2),
+                threads: None,
+                ..SessionOptions::default()
+            },
+        )
+    );
+    assert_ne!(
+        replicas,
+        cache_key(
+            "u2net",
+            &SessionOptions {
+                session_replicas: Some(2),
+                threads: Some(4),
+                ..SessionOptions::default()
+            },
+        )
+    );
     // Custom models include the canonical model_path plus providers/threads.
     let custom_base = cache_key("u2net_custom", &SessionOptions::default());
     let custom_a = cache_key(
@@ -482,7 +523,8 @@ fn cache_key_normalizes_irrelevant_options_per_model() {
             },
         )
     );
-    assert_ne!(
+    // withoutBG ignores poll_timeout, which is only used by Atlas Cloud.
+    assert_eq!(
         without_base,
         cache_key(
             "withoutbg",
@@ -504,6 +546,67 @@ fn cache_key_normalizes_irrelevant_options_per_model() {
             },
         )
     );
+}
+
+#[test]
+fn cache_key_includes_session_replicas_for_all_models() {
+    let cases: &[(&str, SessionOptions)] = &[
+        ("u2net", SessionOptions::default()),
+        (
+            "u2net_custom",
+            SessionOptions {
+                model_path: Some(PathBuf::from("/models/a.onnx")),
+                ..SessionOptions::default()
+            },
+        ),
+        (
+            "sam",
+            SessionOptions {
+                sam_model: Some("vit_b".to_owned()),
+                ..SessionOptions::default()
+            },
+        ),
+        (
+            "atlascloud",
+            SessionOptions {
+                api_key: Some("key-a".to_owned()),
+                ..SessionOptions::default()
+            },
+        ),
+        (
+            "withoutbg",
+            SessionOptions {
+                api_key: Some("key-a".to_owned()),
+                ..SessionOptions::default()
+            },
+        ),
+    ];
+    for (model, base) in cases {
+        let base_key = cache_key(model, base);
+        let replicas_two = SessionOptions {
+            session_replicas: Some(2),
+            ..base.clone()
+        };
+        let replicas_three = SessionOptions {
+            session_replicas: Some(3),
+            ..base.clone()
+        };
+        let key_two = cache_key(model, &replicas_two);
+        let key_three = cache_key(model, &replicas_three);
+        assert_ne!(base_key, key_two, "model {model}");
+        assert_ne!(key_two, key_three, "model {model}");
+        assert_ne!(
+            key_two,
+            cache_key(
+                model,
+                &SessionOptions {
+                    threads: Some(2),
+                    ..replicas_two
+                },
+            ),
+            "threads must stay in the key for {model}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -907,6 +1010,10 @@ async fn typed_build_errors_preserve_variant_for_owner() -> std::result::Result<
             "input",
             |error| matches!(error, RembgError::InvalidInput(message) if message == "bad input"),
         ),
+        ("image", |error| {
+            matches!(error, RembgError::Image(_))
+                || matches!(error, RembgError::InvalidInput(message) if message == "Invalid image data.")
+        }),
     ];
 
     for (kind, check) in cases {
@@ -968,6 +1075,60 @@ async fn typed_build_errors_reach_owner_and_waiter() -> std::result::Result<(), 
                 error,
                 RembgError::ModelPathOutside(ref path) if path == &PathBuf::from("/models")
             ),
+            "unexpected error: {error}"
+        );
+    }
+    assert_eq!(cache.pending_len(), 0);
+    assert_eq!(cache.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn image_build_errors_preserve_kind_for_owner_and_waiters() -> std::result::Result<(), BoxError> {
+    let error = RembgError::Image(image::ImageError::IoError(std::io::Error::other(
+        "bad image",
+    )));
+    let build_error = BuildError::from_error(&error);
+    assert_eq!(build_error.kind, BuildErrorKind::Image);
+    let restored = build_error.to_error();
+    assert!(
+        matches!(restored, RembgError::InvalidInput(ref message) if message == "Invalid image data."),
+        "unexpected restored error: {restored}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn image_build_errors_reach_owner_and_waiter_as_client_errors()
+-> std::result::Result<(), BoxError> {
+    let builder = Arc::new(SlowBuilder::new());
+    builder.set_typed_error("image");
+    let cache = Arc::new(SessionCache::new(4));
+
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let cache = Arc::clone(&cache);
+        let factory = factory(&builder);
+        handles.push(tokio::spawn(async move {
+            cache
+                .get(factory, "u2net".to_owned(), SessionOptions::default())
+                .await
+        }));
+    }
+    wait_until("one failing pending build", || {
+        builder.calls() == 1 && cache.pending_len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    builder.release();
+
+    for handle in handles {
+        let result = timeout(TIMEOUT, handle).await??;
+        let Err(error) = result else {
+            return Err(std::io::Error::other("expected image build error").into());
+        };
+        assert!(
+            matches!(error, RembgError::Image(_)) || matches!(error, RembgError::InvalidInput(_)),
             "unexpected error: {error}"
         );
     }
