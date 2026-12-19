@@ -15,8 +15,8 @@ as historical context and are labeled separately.
 | --- | --- | --- |
 | Workspace test suite | core, server, CLI, load generator | **440 passed, 0 failed** (`cargo test --workspace --all-targets --locked`, including the opt-in real-model tests with `REMBG_U2NETP_PATH` set) |
 | Pillow image-ops golden tests | committed 168-case resize golden fixture + committed luma/normalization/sigmoid/min-max unit tests | **Committed 168-case Pillow-generated resize golden file matches exactly (including the parallel path)**; committed luma/normalization unit goldens pass; offline validation across 60 random 8x8 sigmoid cases (3,840/3,840 values) and a broader resize matrix (516,731 Lanczos + 515,776 bilinear + 127,312 nearest + 2,220 luma values) was also 100% exact |
-| Real-model parity (`u2netp`) | committed Rust vs Python golden alpha masks, 4 fixtures | committed opt-in test asserts mask IoU **1.000000** on all 4, alpha MAE **<= 0.0001/255**, max diff **1**; offline Rust CLI vs Python output measured **0 diff (exact)** on all 4 fixtures after the f64-normalization fix; 16-bit RGB PNG offline reproducer also measured **0 diff** |
-| Closed-form alpha matting | committed pymatting goldens (16x16, 8x8, 128x128) + offline full-size comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on 16x16, 8x8 and 128x128 synthetic cases; full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); release CLI `ae=6`: anime 1.63 s, plants-1 20.3 s / ~659 MB (vs Python pymatting ~36 s on plants-1) |
+| Real-model parity (`u2netp`) | committed Rust vs Python golden alpha masks, 4 fixtures | committed opt-in test asserts mask IoU >= 0.9995, alpha MAE <= 0.1/255 and max diff <= 2 against the Python goldens; offline Rust CLI vs Python output measured **0 diff (exact)** on all 4 fixtures after the f64-normalization fix; 16-bit RGB PNG offline reproducer also measured **0 diff** |
+| Closed-form alpha matting | committed pymatting goldens (16x16, 8x8 tiny fixture, 128x128) + offline full-size comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on a 16x16 synthetic case, the 8x8 lossless `tiny.png` fixture and a 128x128 synthetic case; full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); release CLI `ae=6`: anime 1.63 s, plants-1 20.3 s / ~659 MB (vs Python pymatting ~36 s on plants-1) |
 | Resize throughput | 4000x3000 -> 1024x1024 Lanczos, release, offline local microbenchmark (`cargo run --release -p rembg-core --example bench_resize`) | best **88.7 ms** / mean 110.4 ms after row parallelization (earlier run 425.8 -> 124.8 ms); golden output unchanged |
 | Tiny-model HTTP load test | post-round-2 5,000 requests, concurrency 64, offline local run | **5,000 / 5,000 succeeded, 0 failures**, **693.9 req/s**, p50 66.3 ms, mean 91.8 ms, p95 264.8 ms, p99 418.8 ms (p50/throughput improved with replica pool; tail higher than pre-pool run; not directly comparable to historical 500k soak) |
 | Historical 500k load soak | pre-fix 500,000 requests, concurrency 64, offline local run | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, p50 158.6 ms, p95 304.3 ms, p99 459.6 ms |
@@ -95,8 +95,12 @@ as historical context and are labeled separately.
       in a release CLI run (earlier ~23-27 s / ~765-772 MB; Python pymatting
       ~36 s on the same fixture). The solver keeps a 512 MiB sparse budget,
       32M ICHOL nnz cap, and limits the matrix-free Jacobi fallback to <=4096
-      unknown pixels; larger ICHOL failures return an error so the pipeline
-      falls back to the decontaminated cutout like Python's failure path.
+      unknown pixels; larger ICHOL failures return an error and the pipeline
+      falls back to the decontaminated cutout. Note that Rust catches any
+      `RembgError` around alpha matting while Python catches only `ValueError`,
+      and the 512 MiB sparse / 32M nnz budgets reject oversized trimaps, so
+      extreme large-unknown-region failure inputs can behave differently from
+      Python.
 - **FP16 converter** (`crates/rembg-core/tests/onnx_convert.rs`): committed
   structural Rust tests cover blocked ops (`TopK`, `RoiAlign`,
   `NonMaxSuppression`, etc.) staying float32 with casts around them, `Resize`

@@ -963,9 +963,9 @@ Rust implementation keeps the observable contracts of the Python tool:
   natively in Rust without NumPy, SciPy, pymatting, or Pillow. Resampling and
   luma conversion match Pillow's fixed-point math; input normalization uses
   Python's f64 literals and 16-bit inputs use their high byte like Python.
-  Measured `u2netp` parity is within 1/255 per channel; residual differences
-  are attributed to decoder/JPEG differences (`zune-jpeg` vs Pillow's
-  `libjpeg-turbo`) and are not solely a JPEG effect, while other models and
+  Measured `u2netp` parity on the four checked-in fixtures is exact (0 diff
+  for alpha and RGB against Python), and a 16-bit RGB PNG reproducer also
+  matched Python exactly after the high-byte conversion fix. Other models and
   execution providers may still differ slightly.
 - **FP16 conversion.** `birefnet-general-fp16` converts the float32 model to
   float16 on first use with the pure-Rust ONNX converter, so the Python
