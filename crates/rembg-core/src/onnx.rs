@@ -389,16 +389,24 @@ impl OrtModel {
             Some(limit) => limit.max(1),
             None => default_replica_count(model_bytes, parallelism),
         };
-        let effective = OrtLoadOptions {
-            threads: replica_intra_threads(options.threads, max_replicas, parallelism),
-            providers: selection.supported,
-        };
-        let use_accelerators = effective
-            .providers
+        let providers = selection.supported;
+        let use_accelerators = providers
             .iter()
             .any(|p| !p.eq_ignore_ascii_case(CPU_PROVIDER));
+        // Keep the eagerly loaded session at the caller's requested/default
+        // thread count so single-request latency is unchanged. Additional
+        // replicas use a reduced per-session thread budget to avoid
+        // oversubscribing the CPU when concurrency grows.
+        let initial_options = OrtLoadOptions {
+            threads: options.threads,
+            providers: providers.clone(),
+        };
+        let replica_options = OrtLoadOptions {
+            threads: replica_intra_threads(options.threads, max_replicas, parallelism),
+            providers,
+        };
         let (session, accelerators_active) =
-            load_session(env, path, &effective, use_accelerators, true)?;
+            load_session(env, path, &initial_options, use_accelerators, true)?;
 
         let input_names: Vec<String> = session
             .inputs()
@@ -429,7 +437,7 @@ impl OrtModel {
             max_replicas,
             spec: ReplicaSpec {
                 path: path.to_path_buf(),
-                options: effective,
+                options: replica_options,
                 use_accelerators: AtomicBool::new(accelerators_active),
             },
             pool: Mutex::new(pool),
