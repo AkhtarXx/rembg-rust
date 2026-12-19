@@ -72,7 +72,7 @@ fn ref_mask_value(mask: &Mask, x: u32, y: u32) -> u8 {
 }
 
 fn ref_naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let src = img.to_rgba8();
+    let src = rembg_core::image_ops::to_rgba8(img);
     let (w, h) = (src.width(), src.height());
     let mut out = RgbaImage::new(w, h);
     for y in 0..h {
@@ -91,7 +91,7 @@ fn ref_naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
 }
 
 fn ref_putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let mut out = img.to_rgba8();
+    let mut out = rembg_core::image_ops::to_rgba8(img);
     let (w, h) = (out.width(), out.height());
     for y in 0..h {
         for x in 0..w {
@@ -146,7 +146,7 @@ fn ref_apply_background_color(img: &RgbaImage, color: [u8; 4]) -> RgbaImage {
 }
 
 fn ref_decontaminate_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
-    let rgb = img.to_rgb8();
+    let rgb = rembg_core::image_ops::to_rgb8(img);
     let (w, h) = (rgb.width(), rgb.height());
     let mut alpha = vec![0.0f32; (w as usize) * (h as usize)];
     for y in 0..h {
@@ -184,7 +184,7 @@ fn ref_alpha_matting_cutout(
     background_threshold: i32,
     erode_structure_size: i32,
 ) -> RgbaImage {
-    let rgb = img.to_rgb8();
+    let rgb = rembg_core::image_ops::to_rgb8(img);
     let (w, h) = (rgb.width(), rgb.height());
     let mask = if mask.width() == w && mask.height() == h {
         mask.clone()
@@ -428,7 +428,7 @@ fn remove_image_no_mask_fallback_is_bit_exact_for_sixteen_bit_and_bgcolor() {
     let mut options = RemoveOptions::default();
     options.bgcolor = Some(color);
     let out = remove_image(&input, &NoMaskSession, &options).expect("remove_image");
-    let expected = ref_apply_background_color(&input.to_rgba8(), color);
+    let expected = ref_apply_background_color(&rembg_core::image_ops::to_rgba8(&input), color);
     match out {
         DynamicImage::ImageRgba8(rgba) => assert_eq!(rgba, expected),
         _ => panic!("expected RGBA8 output with bgcolor"),
@@ -506,6 +506,91 @@ fn decontaminate_cutout_matches_reference_formula() {
         decontaminate_cutout(&image, &empty_mask),
         ref_decontaminate_cutout(&image, &empty_mask)
     );
+}
+
+fn ref_concat_v_multi(images: &[DynamicImage]) -> RgbaImage {
+    if images.is_empty() {
+        return RgbaImage::new(0, 0);
+    }
+    let width = images[0].width();
+    let total_height: u32 = images.iter().map(DynamicImage::height).sum();
+    let mut canvas = RgbaImage::from_pixel(width, total_height, Rgba([0, 0, 0, 0]));
+    let mut top = 0u32;
+    for image in images {
+        let rgba = rembg_core::image_ops::to_rgba8(image);
+        let copy_width = width.min(rgba.width());
+        for y in 0..rgba.height() {
+            for x in 0..copy_width {
+                canvas.put_pixel(x, top + y, *rgba.get_pixel(x, y));
+            }
+        }
+        top += image.height();
+    }
+    canvas
+}
+
+#[test]
+fn concat_v_multi_matches_reference_for_all_variants_and_widths() {
+    let wide = 5u32;
+    let images = vec![
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(wide, 2, |x, y| {
+            Rgba([(x * 40) as u8, (y * 90) as u8, 17, (x * 30 + y * 20) as u8])
+        })),
+        // Narrower image: right side of the canvas must stay transparent.
+        DynamicImage::ImageRgb8(RgbImage::from_fn(3, 1, |x, y| {
+            Rgb([(x * 70) as u8, (y * 60) as u8, 200])
+        })),
+        DynamicImage::ImageLuma8(GrayImage::from_fn(2, 2, |x, y| {
+            Luma([((x * 19 + y * 5) % 256) as u8])
+        })),
+        DynamicImage::ImageLumaA8(ImageBuffer::from_fn(4, 1, |x, y| {
+            LumaA([(x * 7 + y * 13) as u8, (x * 3 + y * 17) as u8])
+        })),
+        // Wider than the canvas: extra right columns are cropped like Pillow.
+        DynamicImage::ImageLuma16(ImageBuffer::from_fn(7, 1, |x, y| {
+            Luma([((x * 4000 + y * 7000) % 65536) as u16])
+        })),
+        DynamicImage::ImageLumaA16(ImageBuffer::from_fn(3, 1, |x, y| {
+            LumaA([
+                ((x * 5000 + y * 3000) % 65536) as u16,
+                ((x * 9000 + y * 1000) % 65536) as u16,
+            ])
+        })),
+        DynamicImage::ImageRgb16(ImageBuffer::from_fn(4, 2, |x, y| {
+            Rgb([
+                ((x * 3000) % 65536) as u16,
+                ((y * 9000) % 65536) as u16,
+                40000,
+            ])
+        })),
+        DynamicImage::ImageRgba16(ImageBuffer::from_fn(6, 1, |x, y| {
+            Rgba([
+                ((x * 3000) % 65536) as u16,
+                12345,
+                ((y * 9000) % 65536) as u16,
+                50000,
+            ])
+        })),
+    ];
+    let expected = ref_concat_v_multi(&images);
+    let actual = rembg_core::image_ops::concat_v_multi(images.clone());
+    match actual {
+        DynamicImage::ImageRgba8(rgba) => assert_eq!(rgba, expected),
+        other => panic!("expected RGBA8 concat, got {other:?}"),
+    }
+
+    // Single image is returned unchanged.
+    let single = images[0].clone();
+    let actual = rembg_core::image_ops::concat_v_multi(vec![single.clone()]);
+    assert_eq!(actual.to_rgba8(), single.to_rgba8());
+    assert_eq!(actual.color(), single.color());
+
+    // Empty input produces an empty RGBA image.
+    let empty = rembg_core::image_ops::concat_v_multi(Vec::new());
+    match empty {
+        DynamicImage::ImageRgba8(rgba) => assert_eq!(rgba.dimensions(), (0, 0)),
+        other => panic!("expected empty RGBA8, got {other:?}"),
+    }
 }
 
 #[test]

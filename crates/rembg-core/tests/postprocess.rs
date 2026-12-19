@@ -609,3 +609,122 @@ fn large_erode_size_on_64x64_is_fast() {
         "large erosion took {elapsed:?}"
     );
 }
+
+const CROSS_OFFSETS: [(isize, isize); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
+
+fn reflect_index_ref(index: isize, len: usize) -> usize {
+    let len_i = len as isize;
+    let period = 2 * len_i;
+    let mut reflected = index.rem_euclid(period);
+    if reflected >= len_i {
+        reflected = period - 1 - reflected;
+    }
+    reflected as usize
+}
+
+fn reference_grey_morph(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    offsets: &[(isize, isize)],
+    erode: bool,
+) -> Vec<u8> {
+    let mut output = vec![0u8; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut value = if erode { u8::MAX } else { 0 };
+            for &(dy, dx) in offsets {
+                let ny = reflect_index_ref(y as isize + dy, height);
+                let nx = reflect_index_ref(x as isize + dx, width);
+                let sample = source[ny * width + nx];
+                value = if erode {
+                    value.min(sample)
+                } else {
+                    value.max(sample)
+                };
+            }
+            output[y * width + x] = value;
+        }
+    }
+    output
+}
+
+fn reference_gaussian_blur(source: &[u8], width: usize, height: usize) -> Vec<f64> {
+    let sigma_squared = 2.0_f64 * 2.0;
+    let mut kernel = Vec::with_capacity(17);
+    for offset in -8isize..=8 {
+        let x = offset as f64;
+        kernel.push((-0.5 / sigma_squared * x * x).exp());
+    }
+    let sum: f64 = kernel.iter().sum();
+    for weight in &mut kernel {
+        *weight /= sum;
+    }
+    let radius = 8usize;
+    let mut vertical = vec![0.0f64; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let sy = reflect_index_ref(y as isize + k as isize - radius as isize, height);
+                acc += weight * f64::from(source[sy * width + x]);
+            }
+            vertical[y * width + x] = acc;
+        }
+    }
+    let mut horizontal = vec![0.0f64; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let sx = reflect_index_ref(x as isize + k as isize - radius as isize, width);
+                acc += weight * vertical[y * width + sx];
+            }
+            horizontal[y * width + x] = acc;
+        }
+    }
+    horizontal
+}
+
+fn reference_post_process_mask(mask: &GrayImage) -> GrayImage {
+    let (width, height) = mask.dimensions();
+    let width = width as usize;
+    let height = height as usize;
+    let eroded = reference_grey_morph(mask.as_raw(), width, height, &CROSS_OFFSETS, true);
+    let opened = reference_grey_morph(&eroded, width, height, &CROSS_OFFSETS, false);
+    let blurred = reference_gaussian_blur(&opened, width, height);
+    let output: Vec<u8> = blurred
+        .into_iter()
+        .map(|value| if value < 127.0 { 0 } else { 255 })
+        .collect();
+    GrayImage::from_raw(width as u32, height as u32, output)
+        .unwrap_or_else(|| GrayImage::new(width as u32, height as u32))
+}
+
+#[test]
+fn post_process_mask_parallel_path_matches_sequential_reference_512x512() {
+    let (width, height) = (512u32, 512u32);
+    let mut rng = TestRng::new(0x512C0DE);
+    let pixels: Vec<u8> = (0..width as usize * height as usize)
+        .map(|_| {
+            let value = rng.next_u8();
+            // Mix soft values, binary values and background so opening,
+            // blur and threshold all see interesting boundaries.
+            match value % 4 {
+                0 => 0,
+                1 => 255,
+                other => value.wrapping_mul(other as u8 + 17),
+            }
+        })
+        .collect();
+    let mask = gray(width, height, &pixels);
+    let actual = post_process_mask(&mask);
+    let expected = reference_post_process_mask(&mask);
+    assert_gray_eq(&actual, &expected);
+    assert!(
+        actual
+            .as_raw()
+            .iter()
+            .all(|&value| value == 0 || value == 255)
+    );
+}

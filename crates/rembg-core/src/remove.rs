@@ -19,8 +19,9 @@ pub fn remove_image(
     if image.width() == 0 || image.height() == 0 {
         return Err(RembgError::InvalidInput("image has zero size".into()));
     }
-    let model_img = image_ops::prepare_model_image(image);
-    let masks = session.predict(&model_img, &options.predict)?;
+    let model_img = image_ops::prepare_model_image_cow(image);
+    let model_img: &DynamicImage = &model_img;
+    let masks = session.predict(model_img, &options.predict)?;
 
     let mut cutouts: Vec<DynamicImage> = Vec::with_capacity(masks.len());
     let (model_w, model_h) = (model_img.width(), model_img.height());
@@ -45,7 +46,7 @@ pub fn remove_image(
             DynamicImage::ImageLuma8(mask)
         } else if options.vitmatte {
             let refined = vitmatte::vitmatte_alpha(
-                &model_img,
+                model_img,
                 &mask,
                 options.vitmatte_model.as_deref(),
                 options.alpha_matting_foreground_threshold,
@@ -53,13 +54,13 @@ pub fn remove_image(
                 options.alpha_matting_erode_size,
             )?;
             if options.putalpha {
-                DynamicImage::ImageRgba8(cutout::putalpha_cutout(&model_img, &refined))
+                DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &refined))
             } else {
-                DynamicImage::ImageRgba8(cutout::decontaminate_cutout(&model_img, &refined))
+                DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &refined))
             }
         } else if options.alpha_matting {
             match cutout::alpha_matting_cutout(
-                &model_img,
+                model_img,
                 &mask,
                 options.alpha_matting_foreground_threshold,
                 options.alpha_matting_background_threshold,
@@ -72,18 +73,18 @@ pub fn remove_image(
                         "alpha matting failed; falling back to standard cutout"
                     );
                     if options.putalpha {
-                        DynamicImage::ImageRgba8(cutout::putalpha_cutout(&model_img, &mask))
+                        DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
                     } else {
-                        DynamicImage::ImageRgba8(cutout::decontaminate_cutout(&model_img, &mask))
+                        DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask))
                     }
                 }
             }
         } else if options.putalpha {
-            DynamicImage::ImageRgba8(cutout::putalpha_cutout(&model_img, &mask))
+            DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
         } else if options.decontaminate {
-            DynamicImage::ImageRgba8(cutout::decontaminate_cutout(&model_img, &mask))
+            DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask))
         } else {
-            DynamicImage::ImageRgba8(cutout::naive_cutout(&model_img, &mask))
+            DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &mask))
         };
 
         cutouts.push(cutout);
@@ -104,7 +105,7 @@ pub fn remove_image(
                 DynamicImage::ImageRgba8(rgba)
             }
             other => {
-                let mut rgba = other.to_rgba8();
+                let mut rgba = image_ops::to_rgba8(&other);
                 cutout::apply_background_color_in_place(&mut rgba, color);
                 DynamicImage::ImageRgba8(rgba)
             }

@@ -3,7 +3,7 @@
 use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
 
 use crate::error::{RembgError, Result};
-use crate::image_ops::to_rgb8;
+use crate::image_ops::{to_rgb8, to_rgba8};
 use crate::matting::{estimate_alpha_cf, estimate_foreground_ml, trimap_from_mask};
 use crate::session::Mask;
 
@@ -64,7 +64,7 @@ pub fn naive_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
     let rgba = if let Some(rgba) = img.as_rgba8() {
         rgba
     } else {
-        converted = img.to_rgba8();
+        converted = to_rgba8(img);
         &converted
     };
     let mut out = vec![0u8; pixel_count * 4];
@@ -181,7 +181,7 @@ pub fn putalpha_cutout(img: &DynamicImage, mask: &Mask) -> RgbaImage {
     let mut out = if let Some(rgba) = img.as_rgba8() {
         rgba.clone()
     } else {
-        img.to_rgba8()
+        to_rgba8(img)
     };
     if mask_matches {
         let mask_raw = mask.as_raw();

@@ -1,5 +1,8 @@
 //! Format-specific decoding checks for the shared image loader.
 
+use std::time::{Duration, Instant};
+
+use rembg_core::RembgError;
 use rembg_core::image_ops::load_image;
 
 /// Build an uncompressed 24-bit BGR TGA image (2x2) with no image ID or color map.
@@ -34,4 +37,61 @@ fn tga_is_decoded_without_magic_signature() {
 #[test]
 fn non_image_bytes_are_rejected_even_with_tga_fallback() {
     assert!(load_image(b"not an image at all").is_err());
+}
+
+/// Build an RLE true-color TGA header claiming `width x height` 32-bit pixels
+/// with only a single tiny RLE packet of payload.
+fn tiny_rle_tga(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // id length, color map type, image type (RLE true-color)
+    bytes.extend_from_slice(&[0, 0, 10]);
+    // color map specification (unused)
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0]);
+    // x/y origin, width, height, pixel depth (32-bit BGRA), descriptor
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&[32, 0x28]);
+    // One RLE packet: run length 1 followed by a single BGRA pixel.
+    bytes.extend_from_slice(&[0, 1, 2, 3, 4]);
+    bytes
+}
+
+#[test]
+fn huge_rle_tga_is_rejected_before_allocation() {
+    // 32768 x 32768 RGBA would need 4 GiB if decoded.
+    let started = Instant::now();
+    let error = load_image(&tiny_rle_tga(32_768, 32_768)).expect_err("huge TGA must fail");
+    let elapsed = started.elapsed();
+    match error {
+        RembgError::InvalidInput(message) => {
+            assert!(
+                message.contains("exceeding the limit")
+                    || message.contains("exceeding the limit of")
+                    || message.contains("decoded image"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "huge TGA rejection took {elapsed:?}"
+    );
+
+    // 10000 x 10000 RGBA is under 512 MiB (400 MB) but exceeds 64M pixels.
+    let error = load_image(&tiny_rle_tga(10_000, 10_000)).expect_err("pixel cap TGA must fail");
+    match error {
+        RembgError::InvalidInput(message) => {
+            assert!(
+                message.contains("pixels") && message.contains("exceeding"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    // Dimension cap (each side <= 32768) is still enforced.
+    let error = load_image(&tiny_rle_tga(32_769, 1)).expect_err("dimension cap TGA must fail");
+    assert!(matches!(error, RembgError::InvalidInput(_)));
 }
