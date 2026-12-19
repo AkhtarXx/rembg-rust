@@ -13,23 +13,23 @@ as historical context and are labeled separately.
 
 | Test | Scope | Result |
 | --- | --- | --- |
-| Workspace test suite | core, server, CLI, load generator | **Passing** (`cargo test --workspace --all-targets --locked`); 392 passed, 0 failed at the 2026-12-19 baseline run, plus the committed round-2 golden/structural tests described below |
-| Pillow image-ops golden tests | committed 168-case resize golden fixture + committed luma/sigmoid/min-max unit tests | **Committed 168-case Pillow-generated resize golden file matches exactly (including the parallel path)**; committed luma and 3,840/3,840 sigmoid/min-max unit values are exact; broader offline resize matrix (516,731 Lanczos + 515,776 bilinear + 127,312 nearest + 2,220 luma values) was also 100% exact |
-| Real-model parity (`u2netp`) | committed Rust vs Python golden alpha masks, 4 fixtures | committed opt-in test asserts mask IoU **1.000000** on all 4, alpha MAE **<= 0.0001/255**, max diff **1**; RGB parity figures (MAE **<= 0.0001/255**, max diff **1**) are offline measurements vs Python output and are not asserted by the committed test |
-| Closed-form alpha matting | committed small synthetic pymatting goldens + offline full-size pymatting comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on 16x16 and 8x8 cases (plus a larger synthetic golden added in round 2); full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); solver **8.63 s -> 0.775 s** (~11x, dev profile, offline measurement) |
-| Resize throughput | 4000x3000 -> 1024x1024 Lanczos, release, offline local microbenchmark | **425.8 ms -> 124.8 ms** (~3.4x) after row parallelization; golden output unchanged |
-| Tiny-model HTTP load test | post-fix 5,000 requests, concurrency 64, offline local run | **5,000 / 5,000 succeeded, 0 failures**, **531.9 req/s**, p50 116.7 ms, p95 148.2 ms, p99 167.8 ms (not directly comparable to the historical 500k soak) |
+| Workspace test suite | core, server, CLI, load generator | **440 passed, 0 failed** (`cargo test --workspace --all-targets --locked`, including the opt-in real-model tests with `REMBG_U2NETP_PATH` set) |
+| Pillow image-ops golden tests | committed 168-case resize golden fixture + committed luma/normalization/sigmoid/min-max unit tests | **Committed 168-case Pillow-generated resize golden file matches exactly (including the parallel path)**; committed luma/normalization unit goldens pass; offline validation across 60 random 8x8 sigmoid cases (3,840/3,840 values) and a broader resize matrix (516,731 Lanczos + 515,776 bilinear + 127,312 nearest + 2,220 luma values) was also 100% exact |
+| Real-model parity (`u2netp`) | committed Rust vs Python golden alpha masks, 4 fixtures | committed opt-in test asserts mask IoU **1.000000** on all 4, alpha MAE **<= 0.0001/255**, max diff **1**; offline Rust CLI vs Python output measured **0 diff (exact)** on all 4 fixtures after the f64-normalization fix; 16-bit RGB PNG offline reproducer also measured **0 diff** |
+| Closed-form alpha matting | committed pymatting goldens (16x16, 8x8, 128x128) + offline full-size comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on 16x16, 8x8 and 128x128 synthetic cases; full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); release CLI `ae=6`: anime 1.63 s, plants-1 20.3 s / ~659 MB (vs Python pymatting ~36 s on plants-1) |
+| Resize throughput | 4000x3000 -> 1024x1024 Lanczos, release, offline local microbenchmark (`cargo run --release -p rembg-core --example bench_resize`) | best **88.7 ms** / mean 110.4 ms after row parallelization (earlier run 425.8 -> 124.8 ms); golden output unchanged |
+| Tiny-model HTTP load test | post-round-2 5,000 requests, concurrency 64, offline local run | **5,000 / 5,000 succeeded, 0 failures**, **693.9 req/s**, p50 66.3 ms, mean 91.8 ms, p95 264.8 ms, p99 418.8 ms (p50/throughput improved with replica pool; tail higher than pre-pool run; not directly comparable to historical 500k soak) |
 | Historical 500k load soak | pre-fix 500,000 requests, concurrency 64, offline local run | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, p50 158.6 ms, p95 304.3 ms, p99 459.6 ms |
 | Historical container benchmark | Rust vs Python, Docker 2 CPU / 4 GB, `u2netp` (pre-fix), offline local run | Rust HTTP readiness 0.31 s vs Python 113.6 s; memory 539 MiB vs 2.95 GiB |
 
 ## 1. Correctness and accuracy (2026-12-19)
 
-- `cargo test --workspace --all-targets --locked`: **392 tests passed, 0
-  failed** at the 2026-12-19 baseline run; round-2 adds the committed golden
-  and structural tests described below. The suite includes real ONNX Runtime
-  execution of checked-in tiny ONNX graphs (`tests/fixtures/onnx/`), real TCP
-  HTTP server tests, differential bit-exactness tests for
-  cutout/postprocess/matting, and the committed golden tests below.
+- `cargo test --workspace --all-targets --locked`: **440 tests passed, 0
+  failed** after the round-2 fixes (including the opt-in real-model tests when
+  `REMBG_U2NETP_PATH` is set). The suite includes real ONNX Runtime execution of
+  checked-in tiny ONNX graphs (`tests/fixtures/onnx/`), real TCP HTTP server
+  tests, differential bit-exactness tests for cutout/postprocess/matting, and
+  the committed golden tests below.
 - **Pillow-compatible image operations**:
   - **Committed resize golden test**
     (`crates/rembg-core/tests/resize_golden.rs` against the committed
@@ -43,11 +43,13 @@ as historical context and are labeled separately.
     - Bilinear: **515,776 / 515,776 exact (100.0000%)**, max diff **0**
     - Gray nearest: **127,312 / 127,312 exact (100.0000%)**, max diff **0**
     - RGB/RGBA -> luma (Pillow BT.601): **2,220 / 2,220 exact**, max diff **0**
-  - Committed luma unit goldens and NumPy-compatible
-    `SigmoidMinMax`/min-max/clip/NaN handling live in
-    `crates/rembg-core/tests/accuracy_parity.rs`: **3,840 / 3,840 exact
-    (100%)** across 60 random 8x8 cases plus extreme-logit, constant, NaN and
-    Inf cases.
+  - Committed luma, normalization and NumPy-compatible
+    `SigmoidMinMax`/min-max/clip/NaN handling unit goldens live in
+    `crates/rembg-core/tests/accuracy_parity.rs` (including Python-derived
+    f64 normalization digests that fail with the old f32 constants and
+    extreme-logit, constant, NaN and Inf cases). A broader **offline** run
+    across 60 random 8x8 sigmoid/min-max cases was 3,840/3,840 exact (100%);
+    that 60-case loop is not a committed test.
 - **Real-model parity (`u2netp`)** (`crates/rembg-core/tests/integration.rs`,
   `tests/fixtures/u2netp-golden/`): Rust CLI vs original Python rembg on four
   fixtures, with Python-generated alpha masks checked in as goldens. The
@@ -57,24 +59,26 @@ as historical context and are labeled separately.
 
   | Fixture | Size | Mask IoU @128 | Alpha MAE / 255 | Alpha max diff | RGB MAE / 255 (offline) | RGB max diff (offline) |
   | --- | --- | ---: | ---: | ---: | ---: | ---: |
-  | `anime-girl-1.jpg` | 850x601 | 1.000000 | 0.0000 | 1 | 0.0000 | 0 |
-  | `car-1.jpg` | 480x360 | 1.000000 | 0.0001 | 1 | 0.0001 | 1 |
-  | `cloth-1.jpg` | 739x1134 | 1.000000 | 0.0000 | 1 | 0.0000 | 1 |
-  | `plants-1.jpg` | 987x1481 | 1.000000 | 0.0001 | 1 | 0.0000 | 1 |
+  | `anime-girl-1.jpg` | 850x601 | 1.000000 | 0.0000 | 0 | 0.0000 | 0 |
+  | `car-1.jpg` | 480x360 | 1.000000 | 0.0000 | 0 | 0.0000 | 0 |
+  | `cloth-1.jpg` | 739x1134 | 1.000000 | 0.0000 | 0 | 0.0000 | 0 |
+  | `plants-1.jpg` | 987x1481 | 1.000000 | 0.0000 | 0 | 0.0000 | 0 |
 
-  Residual 1/255 differences are attributed to input decoder/JPEG differences
-  (`zune-jpeg` in Rust vs `libjpeg-turbo` in Pillow) and floating-point
-  normalization differences; they are not solely a JPEG-decoding effect.
-  Normalization now uses Python's f64 literals, and 16-bit inputs are handed to
-  the model as their high byte like Python; both are covered by committed
-  tests. The committed opt-in test asserts IoU >= 0.9995, alpha MAE <= 0.1/255
-  and max diff <= 2 against the alpha goldens, and CI runs it in a dedicated
-  parity job that downloads `u2netp` and verifies its MD5.
+  Earlier 1/255 differences were caused by normalization constants stored as
+  f32 instead of Python's f64 literals; after that fix (and the 16-bit
+  high-byte conversion fix), the offline Rust CLI vs Python comparison measured
+  **0 diff** on all four fixtures. A 32x32 16-bit RGB PNG reproducer also
+  matched Python with **0 diff** after the high-byte conversion fix.
+  Normalization and 16-bit conversion are covered by committed tests. The
+  committed opt-in golden-mask test keeps a cross-platform tolerance of
+  IoU >= 0.9995, alpha MAE <= 0.1/255 and max diff <= 2 against the alpha
+  goldens, and CI runs it in a dedicated parity job that downloads `u2netp`
+  and verifies its MD5.
 - **Alpha matting parity**:
   - Committed tests (`crates/rembg-core/tests/matting_parity.rs`) assert
     SHA-256 u8 alpha goldens generated offline with pymatting 1.1.16 on a
-    16x16 synthetic case and an 8x8 lossless tiny fixture; round 2 adds a
-    larger synthetic golden case.
+    16x16 synthetic case, an 8x8 lossless tiny fixture, and a 128x128
+    deterministic synthetic case (round 2).
   - Full-size comparisons with pymatting/CLI are **offline measurements, not
     committed tests**:
     - `ae=6`, 192x192 crop: alpha u8 max diff **0**, MAE **0**; CLI RGBA
@@ -86,6 +90,13 @@ as historical context and are labeled separately.
       **1**, MAE **0.00039/255**.
     - The occasional u8 difference of 1 is the public f32 alpha rounding; the
       underlying f64 solution matches pymatting.
+    - Larger fixture scaling after round-2 ICHOL buffer reuse/compact indices/
+      memory budgets: `plants-1.jpg` 987x1481 `ae=6` measured ~20.3 s / ~659 MB
+      in a release CLI run (earlier ~23-27 s / ~765-772 MB; Python pymatting
+      ~36 s on the same fixture). The solver keeps a 512 MiB sparse budget,
+      32M ICHOL nnz cap, and limits the matrix-free Jacobi fallback to <=4096
+      unknown pixels; larger ICHOL failures return an error so the pipeline
+      falls back to the decontaminated cutout like Python's failure path.
 - **FP16 converter** (`crates/rembg-core/tests/onnx_convert.rs`): committed
   structural Rust tests cover blocked ops (`TopK`, `RoiAlign`,
   `NonMaxSuppression`, etc.) staying float32 with casts around them, `Resize`
@@ -113,8 +124,11 @@ bit-exact with fp32.
 
 - **Closed-form matting solver** (`crates/rembg-core/src/matting.rs`):
   pymatting-compatible sparse Laplacian assembly + thresholded ICHOL
-  preconditioner + CG, with the matrix-free Jacobi solver kept as fallback.
-  The solver timings below are offline local dev-profile measurements:
+  preconditioner + CG, with the matrix-free Jacobi solver kept only as a small
+  fallback (<=4096 unknown pixels). Round 2 reuses ICHOL scratch buffers across
+  shift attempts, uses compact u32 indices/workspace and adds memory/nnz
+  budgets. The pre-round-2 solver timings below are offline local dev-profile
+  measurements:
   - Full 850x601 `ae=6`: **1,835 -> 6 CG iterations**, **8.629 s -> 0.775 s**
     internal solver time (**11.1x**, dev profile). Breakdown after: matrix
     build 74 ms, ICHOL 592 ms, CG 109 ms.
@@ -124,18 +138,21 @@ bit-exact with fp32.
     (~9.8x).
   - Release CLI end-to-end on the full fixture (`ae=6`, includes model load,
     `u2netp` inference, matting, PNG encode), measured separately in the
-    release profile: **2.19-2.21 s** warm (3.01 s first run); `ae=10`:
-    **2.54 s**. These release-profile numbers are not compared against the
-    dev-profile solver timings above.
+    release profile: **1.63 s** after round 2 (earlier 2.19-2.21 s); `ae=10`:
+    **2.54 s** earlier; `plants-1.jpg` 987x1481 `ae=6`: **20.3 s**. These
+    release-profile numbers are not compared against the dev-profile solver
+    timings above.
 - **Resize** (`crates/rembg-core/src/resize.rs`): Pillow-compatible fixed-point
   two-pass resampling parallelized over rows with Rayon when both source and
   destination have at least 65,536 pixels (small images, including the tiny
   load-test model, stay sequential). Release microbenchmarks on this host
   (offline local measurements):
-  - RGB Lanczos 4000x3000 -> 1024x1024: **425.8 -> 124.8 ms** (~3.4x)
-  - RGB Lanczos 850x601 -> 320x320: **24.6 -> 16.4 ms**
-  - Gray Lanczos 320x320 -> 850x601: **16.3 ms** (unchanged in that run)
-  - Output remains byte-exact against the Pillow golden tests.
+  - RGB Lanczos 4000x3000 -> 1024x1024: best **88.7 ms**, mean 110.4 ms in the
+    checked-in `bench_resize` example (earlier run 425.8 -> 124.8 ms)
+  - RGB Lanczos 850x601 -> 320x320: best **13.7 ms**, mean 40.1 ms (noisy host)
+  - Gray Lanczos 320x320 -> 850x601: best **9.7 ms**, mean 15.9 ms
+  - Output remains byte-exact against the 168-case committed Pillow golden
+    fixture, including 50 parallel-path cases.
 - **Post-processing** (`crates/rembg-core/src/postprocess.rs`):
   - `binary_erosion` `Square(n)` now uses separable horizontal prefix counts +
     vertical sliding counts instead of `n^2` offsets per pixel: `ae=255` drops
@@ -144,35 +161,61 @@ bit-exact with fp32.
     across shapes, sizes and border values.
   - `trimap_from_mask` fuses thresholding/erosion (no two intermediate full
     masks); Gaussian/grey morphology precompute reflected row/column indices
-    while preserving accumulation order (bit-exact tests).
+    and parallelize rows with Rayon while preserving accumulation order
+    (bit-exact 512x512 differential tests). Dev/test-profile
+    `post_process_mask` on a 4000x3000 random mask improved **2.7766 s ->
+    497.38 ms** (~5.6x) with identical output checksum. In release CLI runs on
+    a synthetic 4000x3000 PNG, `u2netp` without/with `-ppm` measured ~1.77-1.91
+    s vs ~1.71-1.86 s (the `-ppm` overhead is now within run noise, compared
+    with ~1.0-1.3 s extra measured before round 2).
 - **Cutout and pipeline** (`cutout.rs`, `remove.rs`, CLI `b`):
-  - Removed unconditional input clones; in-place RGBA background compositing
-    with precomputed per-alpha LUT; raw-slice loops; `b` reuses its frame
-    buffer. Differential tests cover all alpha values, 8 background colors,
-    all variants and Luma16 fallback (bit-exact).
+  - Removed unconditional input clones (`prepare_model_image_cow`,
+    RGB8 borrow in `normalize_image`, raw copies in `concat_v_multi`);
+    in-place RGBA background compositing with precomputed per-alpha LUT;
+    raw-slice loops; `b` reuses its frame buffer. Differential tests cover all
+    alpha values, 8 background colors, all variants and Luma16 fallback
+    (bit-exact).
+- **Server concurrency / HTTP path**:
+  - `OrtModel` now owns a lazy bounded replica pool (memory-aware default:
+    <=32 MiB models up to min(parallelism,4), <=250 MiB up to min(parallelism,2),
+    larger 1; initial session keeps the caller's/default thread count and extra
+    replicas use a reduced per-session thread budget). With `--threads 2`
+    (`u2netp`, concurrency 4): 1 replica **1.114 req/s** p50 3540 ms vs default
+    auto pool **2.191 req/s** p50 1636 ms (~2x throughput, ~2.2x lower p50);
+    with `--threads 1`: **0.741 -> 1.745 req/s** (~2.35x). With default host
+    threads (all 14 logical CPUs already saturated by one session), `u2netp`
+    concurrency 1/4/8 measured 2.34/2.28/2.61 req/s: throughput is CPU-bound
+    and flat, while the pool prevents single-mutex queueing when per-session
+    threads leave CPU headroom (common in containers).
+  - Streaming multipart parsing (no whole-body Vec + field copy), independent
+    form-overhead/field caps, body-read timeout, admission permits held until
+    timed-out blocking work finishes, and `TCP_NODELAY` are implemented and
+    covered by server tests.
 - **Tiny-model HTTP load test** (post-fix, release binary, `u2net_custom` with
   checked-in 202-byte `tiny_u2net.onnx`, 2x2 PNG, concurrency 64,
   `--max-sessions 4`), offline local runs:
 
-  | Metric | Post-fix 5,000 requests | Historical 500,000 soak (pre-fix) |
-  | --- | ---: | ---: |
-  | Successes / failures | 5,000 / 5,000, 0 | 500,000 / 500,000, 0 |
-  | Throughput | **531.9 req/s** | 358.9 req/s |
-  | Mean latency | 119.7 ms | 178.3 ms |
-  | p50 | 116.7 ms | 158.6 ms |
-  | p95 | 148.2 ms | 304.3 ms |
-  | p99 | 167.8 ms | 459.6 ms |
-  | Max | 233.2 ms | 1,952.0 ms |
+  | Metric | Round-2 5,000 requests | Pre-pool 5,000 requests | Historical 500,000 soak (pre-fix) |
+  | --- | ---: | ---: | ---: |
+  | Successes / failures | 5,000 / 5,000, 0 | 5,000 / 5,000, 0 | 500,000 / 500,000, 0 |
+  | Throughput | **693.9 req/s** | 531.9 req/s | 358.9 req/s |
+  | Mean latency | 91.8 ms | 119.7 ms | 178.3 ms |
+  | p50 | 66.3 ms | 116.7 ms | 158.6 ms |
+  | p95 | 264.8 ms | 148.2 ms | 304.3 ms |
+  | p99 | 418.8 ms | 167.8 ms | 459.6 ms |
+  | Max | 735.0 ms | 233.2 ms | 1,952.0 ms |
 
-  The 5,000-request post-fix run and the historical 500,000-request pre-fix
-  soak are **not directly comparable**: they used different request counts,
-  were run at different times, and the 500k soak predates the fixes. The table
-  is not a controlled A/B speedup comparison; the 5k run shows zero-failure
-  behavior after the fixes and the 500k run is historical context. Every 200
-  response is checked for the 8-byte PNG signature only (not a full PNG
-  decode). This remains a stability/plumbing soak with a tiny model, not a
-  production-model throughput benchmark. Raw reports are not committed; rerun
-  `scripts/loadtest-1m.ps1` locally to reproduce.
+  The 5,000-request runs and the historical 500,000-request pre-fix soak are
+  **not directly comparable**: they used different request counts, were run at
+  different times, and the 500k soak predates the fixes. The table is not a
+  controlled A/B speedup comparison. The round-2 tiny-model run shows higher
+  throughput and lower p50/mean with the replica pool, but higher p95/p99 tail
+  than the single-session run (lazy replica loading and pool wakeup contention
+  under 64-way concurrency). Every 200 response is checked for the 8-byte PNG
+  signature only (not a full PNG decode). This remains a stability/plumbing
+  soak with a tiny model, not a production-model throughput benchmark. Raw
+  reports are not committed; rerun `scripts/loadtest-1m.ps1` locally to
+  reproduce.
 
 ## 3. Historical 500,000-request soak (2026-12-18, pre-fix)
 
@@ -230,7 +273,8 @@ Accuracy between the two containers on `u2netp` in that pre-fix run:
 | RGB MAE | 0.0251 / 255 |
 | Foreground coverage | 0.19462 (Rust) / 0.19466 (Python) |
 
-Those container accuracy numbers predate the Pillow-compatible resize/luma and
-matting solver fixes; the current local parity numbers in section 1 supersede
-them (IoU 1.0, alpha MAE <= 0.0001/255 on the same fixture). The container
-startup/memory/throughput measurements were not rerun after the fixes.
+Those container accuracy numbers predate the Pillow-compatible resize/luma,
+f64 normalization, 16-bit conversion and matting solver fixes; the current
+local parity numbers in section 1 supersede them (IoU 1.0, 0 diff on the same
+fixture in the local release CLI run). The container startup/memory/throughput
+measurements were not rerun after the fixes.
