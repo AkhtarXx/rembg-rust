@@ -57,6 +57,36 @@ fn decode_image(data: &[u8], apply_orientation: bool) -> Result<DynamicImage> {
     if data.is_empty() {
         return Err(RembgError::InvalidInput("empty image data".into()));
     }
+    let decoded = decode_image_inner(data, apply_orientation);
+    // ICO files can embed a PNG image. If the ICO decoder rejects the embedded
+    // PNG (e.g. non-RGBA PNG), retry by locating the PNG signature inside the
+    // ICO container and decoding it directly. Python Pillow handles these
+    // files, so this keeps parity for a format the `image` crate's ICO decoder
+    // cannot process.
+    if decoded.is_err()
+        && data.len() >= 8
+        && data[0] == 0x00
+        && data[1] == 0x00
+        && data[2] == 0x01
+        && data[3] == 0x00
+    {
+        const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        if let Some(offset) = data
+            .windows(PNG_SIGNATURE.len())
+            .position(|w| w == PNG_SIGNATURE)
+        {
+            if let Ok(fallback) = decode_image_inner(&data[offset..], apply_orientation) {
+                return Ok(fallback);
+            }
+        }
+    }
+    decoded
+}
+
+fn decode_image_inner(data: &[u8], apply_orientation: bool) -> Result<DynamicImage> {
+    if data.is_empty() {
+        return Err(RembgError::InvalidInput("empty image data".into()));
+    }
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| RembgError::InvalidInput(format!("could not read image header: {e}")))?;

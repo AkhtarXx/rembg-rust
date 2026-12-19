@@ -56,7 +56,16 @@ pub fn remove_image(
             if options.putalpha {
                 DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &refined))
             } else {
-                DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &refined)?)
+                match cutout::decontaminate_cutout(model_img, &refined) {
+                    Ok(cutout_img) => DynamicImage::ImageRgba8(cutout_img),
+                    Err(fallback_error) => {
+                        warn!(
+                            %fallback_error,
+                            "decontaminate failed; using naive cutout"
+                        );
+                        DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &refined))
+                    }
+                }
             }
         } else if options.alpha_matting {
             match cutout::alpha_matting_cutout(
@@ -75,14 +84,32 @@ pub fn remove_image(
                     if options.putalpha {
                         DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
                     } else {
-                        DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask)?)
+                        match cutout::decontaminate_cutout(model_img, &mask) {
+                            Ok(cutout_img) => DynamicImage::ImageRgba8(cutout_img),
+                            Err(fallback_error) => {
+                                warn!(
+                                    %fallback_error,
+                                    "decontaminate fallback failed; using naive cutout"
+                                );
+                                DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &mask))
+                            }
+                        }
                     }
                 }
             }
         } else if options.putalpha {
             DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
         } else if options.decontaminate {
-            DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask)?)
+            match cutout::decontaminate_cutout(model_img, &mask) {
+                Ok(cutout_img) => DynamicImage::ImageRgba8(cutout_img),
+                Err(fallback_error) => {
+                    warn!(
+                        %fallback_error,
+                        "decontaminate failed; using naive cutout"
+                    );
+                    DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &mask))
+                }
+            }
         } else {
             DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &mask))
         };

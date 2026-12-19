@@ -69,11 +69,23 @@ as historical context and are labeled separately.
   high-byte conversion fix), the offline Rust CLI vs Python comparison measured
   **0 diff** on all four fixtures. A 32x32 16-bit RGB PNG reproducer also
   matched Python with **0 diff** after the high-byte conversion fix.
+  For inputs containing transparent pixels (palette+tRNS PNG, transparent GIF,
+  alpha-WebP, RGBA with alpha=0), the Rust CLI's default `bgcolor=(0,0,0,0)`
+  composites transparent-pixel RGB to zero; the Python library API
+  (`remove()` with `bgcolor=None`) preserves it. Visible pixels (alpha > 0)
+  still match exactly. Use `--bgcolor` explicitly on the Python CLI side for
+  a fully byte-exact comparison.
   Normalization and 16-bit conversion are covered by committed tests. The
   committed opt-in golden-mask test keeps a cross-platform tolerance of
   IoU >= 0.9995, alpha MAE <= 0.1/255 and max diff <= 2 against the alpha
   goldens, and CI runs it in a dedicated parity job that downloads `u2netp`
   and verifies its MD5.
+- **Known format limitations** (Rust `image` crate decoder gaps vs Pillow):
+  - Float32 TIFF (IEEE FP sample format) is rejected with a decode error;
+    Python Pillow opens and converts it. Use 8-bit or 16-bit TIFF.
+  - ICO files with BMP-embedded images work; ICO files with PNG-embedded
+    images are handled by a PNG-signature fallback decoder (added round 3).
+  - PSD, MPO, WMF and other Pillow-only formats are not supported.
 - **Alpha matting parity**:
   - Committed tests (`crates/rembg-core/tests/matting_parity.rs`) assert
     SHA-256 u8 alpha goldens generated offline with pymatting 1.1.16 on a
@@ -96,12 +108,13 @@ as historical context and are labeled separately.
       in a release CLI run (earlier ~23-27 s / ~765-772 MB; Python pymatting
       ~36 s on the same fixture). The solver keeps a 512 MiB sparse budget,
       32M ICHOL nnz cap, and limits the matrix-free Jacobi fallback to <=4096
-      unknown pixels; larger ICHOL failures return an error and the pipeline
-      falls back to the decontaminated cutout. Note that Rust catches any
+      unknown pixels; larger ICHOL failures fall back through decontaminate to
+      the naive cutout (matching Python's "always produce output" behavior for
+      oversized images). Note that Rust catches any
       `RembgError` around alpha matting while Python catches only `ValueError`,
       and the 512 MiB sparse / 32M nnz budgets reject oversized trimaps, so
-      extreme large-unknown-region failure inputs can behave differently from
-      Python.
+      extreme large-unknown-region inputs fall back sooner than Python's
+      full solve.
 - **FP16 converter** (`crates/rembg-core/tests/onnx_convert.rs`): committed
   structural Rust tests cover blocked ops (`TopK`, `RoiAlign`,
   `NonMaxSuppression`, etc.) staying float32 with casts around them, `Resize`

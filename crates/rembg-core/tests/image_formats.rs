@@ -39,6 +39,23 @@ fn non_image_bytes_are_rejected_even_with_tga_fallback() {
     assert!(load_image(b"not an image at all").is_err());
 }
 
+#[test]
+fn ico_with_embedded_png_falls_back_to_png_decode() {
+    // Build a minimal ICO container with an embedded non-RGBA PNG (the ICO
+    // decoder's known weakness) and verify the PNG fallback path decodes it.
+    let png_bytes: Vec<u8> = include_bytes!("../../../tests/fixtures/tiny.png").to_vec();
+    // ICO header: reserved=0, type=1 (icon), count=1
+    let mut ico = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00];
+    // ICONDIRENTRY: 16 bytes
+    ico.extend_from_slice(&[0x02, 0x02, 0x00, 0x00]); // width, height, colors, reserved
+    ico.extend_from_slice(&[0x01, 0x00, 0x20, 0x00]); // planes, bpp
+    ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset after header+entry
+    ico.extend_from_slice(&png_bytes);
+    let image = load_image(&ico).expect("decode ICO with embedded PNG");
+    assert!(image.width() > 0 && image.height() > 0);
+}
+
 /// Build an RLE true-color TGA header claiming `width x height` 32-bit pixels
 /// with only a single tiny RLE packet of payload.
 fn tiny_rle_tga(width: u16, height: u16) -> Vec<u8> {

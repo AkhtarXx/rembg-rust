@@ -791,11 +791,12 @@ fn remove_to_png_matches_remove_image() {
 }
 
 #[test]
-fn oversized_foreground_and_matting_requests_fail_cleanly_without_fallback_bypass() {
+fn oversized_foreground_and_matting_requests_fall_back_to_naive_cutout() {
     // 4000x3001 = 12,004,000 pixels is just over the 12M matting/foreground
     // budget. Both the direct decontaminate path and the alpha-matting
-    // fallback path must return a clear budget error instead of allocating
-    // full-frame f32/f64 working buffers.
+    // fallback path must produce a naive-cutout output instead of allocating
+    // full-frame f32/f64 working buffers. Python rembg also produces output
+    // for these sizes (its pymatting has no such budget).
     let (width, height) = (4000u32, 3001u32);
     let image = DynamicImage::ImageRgb8(RgbImage::new(width, height));
     let session = FixedMaskSession {
@@ -806,10 +807,16 @@ fn oversized_foreground_and_matting_requests_fail_cleanly_without_fallback_bypas
         let mut options = RemoveOptions::default();
         options.alpha_matting = alpha_matting;
         options.decontaminate = decontaminate;
-        let error = remove_image(&image, &session, &options).expect_err("budget rejection");
-        assert!(matches!(error, RembgError::Matting(_)), "{error:?}");
-        let message = error.to_string();
-        assert!(message.contains("too large"), "{message}");
-        assert!(message.contains("pixel limit"), "{message}");
+        let cutout = remove_image(&image, &session, &options)
+            .expect("oversized request falls back to naive cutout");
+        let rgba = cutout.to_rgba8();
+        // The fixed session produces an all-zero mask, so the naive cutout
+        // output must be fully transparent and match the image dimensions.
+        assert_eq!(rgba.width(), width);
+        assert_eq!(rgba.height(), height);
+        assert!(
+            rgba.pixels().all(|p| p[3] == 0),
+            "naive fallback should be fully transparent for a zero mask"
+        );
     }
 }
