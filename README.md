@@ -320,6 +320,7 @@ rembg s --host 0.0.0.0 --port 7000 --log_level info
 rembg s --no-ui
 rembg s --allow-remote-models
 rembg s --max-sessions 4
+rembg s --threads 2 --session-replicas 4
 ```
 
 | Flag | Default | Description |
@@ -327,7 +328,8 @@ rembg s --max-sessions 4
 | `-p`, `--port <PORT>` | `7000` | Port to listen on |
 | `-h`, `--host <HOST>` | `0.0.0.0` | Host/interface to bind |
 | `-l`, `--log_level <LEVEL>` | `info` | Log level |
-| `-t`, `--threads <N>` | unset | ONNX Runtime inference thread hint; `OMP_NUM_THREADS` is used as the fallback when unset |
+| `-t`, `--threads <N>` | unset | ONNX Runtime intra-op thread hint; `OMP_NUM_THREADS` is the fallback when unset. Setting an explicit thread count also enables the capped automatic session replica pool |
+| `--session-replicas <N>` | unset | Maximum ONNX sessions per cached model (`1..=8`). Unset uses the automatic memory/CPU-aware policy (one session by default; pool capped by `threads * replicas <= CPU` when threads are explicit). HTTP clients cannot override this |
 | `--no-ui` | off | Disable the browser UI at `/` |
 | `--allow-remote-models` | off | Allow `withoutbg` and `atlascloud` in requests |
 | `--max-sessions <N>` | `8` | Maximum number of model sessions kept loaded |
@@ -377,6 +379,7 @@ are rejected before any model is loaded.
 | Key | Type | Scope | Description |
 | --- | --- | --- | --- |
 | `model_path` | string | session | Path to a custom ONNX model under `$REMBG_HOME` or the legacy home |
+| `session_replicas` | integer | tuning | Per-model ONNX session replica cap (`1..=8`). Honored by CLI/library callers; the HTTP server ignores client values and uses `--session-replicas` |
 | `sam_model` | string | session | SAM checkpoint: `sam_vit_b_01ec64`, `sam_vit_l_0b3195`, or `sam_vit_h_4b8939` |
 | `sam_quant` | boolean | session | Use the quantized SAM encoder and decoder |
 | `api_key` | string | session | API key for `withoutbg` or `atlascloud` |
@@ -719,31 +722,54 @@ expanded before validation.
   (`64:ff9b::/96`) addresses. Connections are pinned to the validated IP to
   prevent DNS rebinding, every redirect is re-validated (up to 5 redirects),
   and the downloaded body is limited to 50 MiB.
-- **Extras allowlist.** Both the CLI and the HTTP API accept only the 12 keys
+- **Extras allowlist.** Both the CLI and the HTTP API accept only the 13 keys
   listed in [Extras allowlist](#extras-allowlist). Malformed JSON, non-object
   values, unknown keys, and wrong value types are rejected before a model is
   loaded. Session-affecting extras are part of the session cache key;
-  prediction-only extras reuse the cached session.
+  prediction-only extras reuse the cached session. HTTP `extras` is capped at
+  256 KiB and the server ignores client-supplied `session_replicas` (it always
+  uses server configuration, capped at 8).
 - **Model names and parameters are validated.** HTTP `model` values must match
   a registered model name exactly, with remote models excluded unless enabled.
   `af`, `ab`, and `ae` are bounded to `0` to `255`; `bgc` must contain three or
   four integers from `0` to `255`; SAM prompts are schema-checked; `sam_model`
   and `vitmatte_model` are allowlisted before they reach a URL or file path.
-- **Upload limit.** `POST /api/remove` accepts at most 50 MiB of image data plus
-  1 MiB of multipart overhead (51 MiB total body limit). Requests over the limit
-  are rejected with `413`. URL-fetched images are limited to 50 MiB, and cloud
-  API uploads are limited to 20 MiB after PNG encoding.
+- **Upload and memory limits.** `POST /api/remove` streams multipart data with
+  at most 50 MiB of image data, 1 MiB of non-file form overhead, 32 form fields,
+  and a 256 KiB `extras` field; requests over a limit are rejected (`413`).
+  URL-fetched images and cloud API uploads are limited to 50 MiB and 20 MiB
+  (after PNG encoding) respectively. Decoded images are capped at 32,768 px per
+  side, 16,000,000 pixels, and 512 MiB before allocation; heavy operations have
+  lower budgets (12M pixels for matting/foreground/SAM/cloth, 768 MiB estimated
+  foreground working set, 512 MiB SAM warp memory, 16M pixels for postprocess)
+  and return a clean error instead of allocating multi-GiB buffers. Body reads
+  time out after 30 s (`408`), admission is bounded (`max_in_flight` default 64,
+  `503` + `Retry-After`), request processing times out after 300 s (`504`), and
+  a timed-out blocking task keeps its admission permit until it finishes.
+  Server-side DNS resolution for URL fetches and Atlas Cloud output URLs is
+  bounded to 10 s.
 - **Path validation.** `model_path` is canonicalized with symlinks resolved and
   must stay within `$REMBG_HOME` or the legacy home. Traversal, sibling-prefix
   paths, and symlink escapes are refused.
-- **Download integrity.** Model files are fetched over HTTPS and verified
-  against pinned SHA-256 or MD5 digests (SAM files are pinned by MD5), then
-  atomically moved into place. `MODEL_CHECKSUM_DISABLED` is an explicit opt-out
-  for custom files. Atlas Cloud output URLs must be `https`.
-- **Bounded session cache.** The server keeps at most `--max-sessions` model
-  sessions in a bounded LRU cache (default 8). Concurrent misses for the same
-  key share a single build, at most `max-sessions` builds run at once, and
-  failed builds are not cached.
+- **Download integrity.** Model files are fetched over HTTPS (loopback HTTP is
+  allowed only for local tests), redirects are limited to 5 hops with
+  HTTPS-to-HTTP downgrades rejected, downloads are capped at 4 GiB, and files
+  are verified against pinned SHA-256 or MD5 digests (SAM files are pinned by
+  MD5), then atomically moved into place. Existing regular/ViTMatte/SAM files
+  are re-verified before reuse; converted fp16 outputs and assembled SAM
+  `vit_h` sidecars carry atomic SHA-256 sidecar metadata and reject symlinked
+  or mismatched files. `MODEL_CHECKSUM_DISABLED` is an explicit opt-out for
+  custom files. Atlas Cloud output URLs must be `https` and pass the same
+  public-IP/DNS-pinned SSRF guard as URL fetches (private, loopback, link-local,
+  reserved, metadata and transition addresses are rejected).
+- **Bounded session cache and ViTMatte.** The server keeps at most
+  `--max-sessions` model sessions in a bounded LRU cache (default 8). Concurrent
+  misses for the same key share a single build, pending builds are capped, and
+  failed builds are not cached. Each local model may lazily add up to its
+  replica cap (default one session; explicit `--threads`/`--session-replicas`
+  enables a capped pool with FIFO slot handoff, and `--session-replicas` is
+  capped at 8). ViTMatte sessions use a bounded 2-variant LRU cache with
+  single-flight loading and follow the server's thread/replica settings.
 - **CORS.** The server allows cross-origin requests from any origin but
   disables credentials, so browser cookies and ambient credentials are not
   exposed.

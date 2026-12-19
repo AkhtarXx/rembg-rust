@@ -13,19 +13,19 @@ as historical context and are labeled separately.
 
 | Test | Scope | Result |
 | --- | --- | --- |
-| Workspace test suite | core, server, CLI, load generator | **440 passed, 0 failed** (`cargo test --workspace --all-targets --locked`, including the opt-in real-model tests with `REMBG_U2NETP_PATH` set) |
+| Workspace test suite | core, server, CLI, load generator | **474 passed, 0 failed** (`cargo test --workspace --all-targets --locked`, including the opt-in real-model tests with `REMBG_U2NETP_PATH` set) |
 | Pillow image-ops golden tests | committed 168-case resize golden fixture + committed luma/normalization/sigmoid/min-max unit tests | **Committed 168-case Pillow-generated resize golden file matches exactly (including the parallel path)**; committed luma/normalization unit goldens pass; offline validation across 60 random 8x8 sigmoid cases (3,840/3,840 values) and a broader resize matrix (516,731 Lanczos + 515,776 bilinear + 127,312 nearest + 2,220 luma values) was also 100% exact |
 | Real-model parity (`u2netp`) | committed Rust vs Python golden alpha masks, 4 fixtures | committed opt-in test asserts mask IoU >= 0.9995, alpha MAE <= 0.1/255 and max diff <= 2 against the Python goldens; offline Rust CLI vs Python output measured **0 diff (exact)** on all 4 fixtures after the f64-normalization fix; 16-bit RGB PNG offline reproducer also measured **0 diff** |
-| Closed-form alpha matting | committed pymatting goldens (16x16, 8x8 tiny fixture, 128x128) + offline full-size comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on a 16x16 synthetic case, the 8x8 lossless `tiny.png` fixture and a 128x128 synthetic case; full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); release CLI `ae=6`: anime 1.63 s, plants-1 20.3 s / ~659 MB (vs Python pymatting ~36 s on plants-1) |
+| Closed-form alpha matting | committed pymatting goldens (16x16, 8x8 tiny fixture, 128x128, 80x80 parallel path) + offline full-size comparison | committed tests check pymatting 1.1.16 SHA-256 goldens on 16x16, 8x8 lossless `tiny.png`, 128x128, and an 80x80 case with 4,700 unknown pixels (> the 4,096 Rayon threshold); full 850x601 **offline** comparison: f32 alpha **bitwise identical**; u8 alpha max diff **1** (f32 cast rounding); release CLI `ae=6`: anime 1.63 s, plants-1 20.3 s / ~659 MB (vs Python pymatting ~36 s on plants-1) |
 | Resize throughput | 4000x3000 -> 1024x1024 Lanczos, release, offline local microbenchmark (`cargo run --release -p rembg-core --example bench_resize`) | best **88.7 ms** / mean 110.4 ms after row parallelization (earlier run 425.8 -> 124.8 ms); golden output unchanged |
-| Tiny-model HTTP load test | post-round-2 5,000 requests, concurrency 64, offline local run | **5,000 / 5,000 succeeded, 0 failures**, **693.9 req/s**, p50 66.3 ms, mean 91.8 ms, p95 264.8 ms, p99 418.8 ms (p50/throughput improved with replica pool; tail higher than pre-pool run; not directly comparable to historical 500k soak) |
+| Tiny-model HTTP load test | round-3 default (single-session fast path), 5,000 requests, concurrency 64, offline local run | **5,000 / 5,000 succeeded, 0 failures**, 407-427 req/s, p50 141-143 ms, p95 228-257 ms, p99 261-336 ms under a loaded host (other processes at 68-96% CPU; see section 2 for the pool history and caveats) |
 | Historical 500k load soak | pre-fix 500,000 requests, concurrency 64, offline local run | **500,000 / 500,000 succeeded, 0 failures**, 358.9 req/s, p50 158.6 ms, p95 304.3 ms, p99 459.6 ms |
 | Historical container benchmark | Rust vs Python, Docker 2 CPU / 4 GB, `u2netp` (pre-fix), offline local run | Rust HTTP readiness 0.31 s vs Python 113.6 s; memory 539 MiB vs 2.95 GiB |
 
 ## 1. Correctness and accuracy (2026-12-19)
 
-- `cargo test --workspace --all-targets --locked`: **440 tests passed, 0
-  failed** after the round-2 fixes (including the opt-in real-model tests when
+- `cargo test --workspace --all-targets --locked`: **474 tests passed, 0
+  failed** after the round-3 fixes (including the opt-in real-model tests when
   `REMBG_U2NETP_PATH` is set). The suite includes real ONNX Runtime execution of
   checked-in tiny ONNX graphs (`tests/fixtures/onnx/`), real TCP HTTP server
   tests, differential bit-exactness tests for cutout/postprocess/matting, and
@@ -77,8 +77,9 @@ as historical context and are labeled separately.
 - **Alpha matting parity**:
   - Committed tests (`crates/rembg-core/tests/matting_parity.rs`) assert
     SHA-256 u8 alpha goldens generated offline with pymatting 1.1.16 on a
-    16x16 synthetic case, an 8x8 lossless tiny fixture, and a 128x128
-    deterministic synthetic case (round 2).
+    16x16 synthetic case, an 8x8 lossless tiny fixture, a 128x128
+    deterministic synthetic case, and an 80x80 case with 4,700 unknown pixels
+    that exercises the parallel CSR matvec/CG path (>4,096 threshold).
   - Full-size comparisons with pymatting/CLI are **offline measurements, not
     committed tests**:
     - `ae=6`, 192x192 crop: alpha u8 max diff **0**, MAE **0**; CLI RGBA
@@ -180,46 +181,62 @@ bit-exact with fp32.
     alpha values, 8 background colors, all variants and Luma16 fallback
     (bit-exact).
 - **Server concurrency / HTTP path**:
-  - `OrtModel` now owns a lazy bounded replica pool (memory-aware default:
-    <=32 MiB models up to min(parallelism,4), <=250 MiB up to min(parallelism,2),
-    larger 1; initial session keeps the caller's/default thread count and extra
-    replicas use a reduced per-session thread budget). With `--threads 2`
-    (`u2netp`, concurrency 4): 1 replica **1.114 req/s** p50 3540 ms vs default
-    auto pool **2.191 req/s** p50 1636 ms (~2x throughput, ~2.2x lower p50);
-    with `--threads 1`: **0.741 -> 1.745 req/s** (~2.35x). With default host
-    threads (all 14 logical CPUs already saturated by one session), `u2netp`
-    concurrency 1/4/8 measured 2.34/2.28/2.61 req/s: throughput is CPU-bound
-    and flat, while the pool prevents single-mutex queueing when per-session
-    threads leave CPU headroom (common in containers).
+  - `OrtModel` owns a lazy bounded replica pool (cap `MAX_SESSION_REPLICAS = 8`).
+    The automatic policy now keeps **one session** when neither `--threads` nor
+    `--session-replicas` is set, using a direct session-mutex fast path (no
+    condvar/queue overhead, preserving single-request latency and tail
+    behavior). When threads are explicit (`--threads N` or `OMP_NUM_THREADS`),
+    the memory-aware tier (<=32 MiB up to 4, <=250 MiB up to 2, larger 1) is
+    capped so `threads * replicas <= available_parallelism`; explicit
+    `--session-replicas` is clamped to `1..=8`. Slot handoff is FIFO via
+    per-waiter channels (no `notify_all` thundering herd or barging), loading
+    is RAII-guarded, and total intra-op threads stay bounded near the CPU
+    count when a pool is active.
+  - Measured `u2netp` concurrency 4 with `--threads 2` (host under load):
+    1 replica **0.836 req/s** p50 4635 ms vs auto pool **1.744 req/s** p50
+    1691 ms (~2.1x throughput, ~2.7x lower p50); an earlier lighter-load run
+    measured 1.114 vs 2.191 req/s (p50 3540 vs 1636 ms). With `--threads 1`
+    (earlier run): 0.741 -> 1.745 req/s. With default host threads (one
+    session already saturating all 14 logical CPUs), `u2netp` throughput is
+    CPU-bound and flat; the pool helps when per-session threads leave CPU
+    headroom (common in containers).
+  - Round-3 hardening: client-supplied `extras.session_replicas` is ignored by
+    the HTTP server (server config only, capped at 8); query/multipart extras
+    capped at 256 KiB; ViTMatte uses a bounded 2-variant LRU cache with
+    single-flight loading and follows server thread/replica settings; DNS
+    lookups for SSRF/Atlas Cloud output URLs have 10 s timeouts; decoded images
+    capped at 16M pixels/512 MiB with heavy-path budgets (12M px matting/
+    foreground/SAM/cloth, 768 MiB foreground working set, 512 MiB SAM warp,
+    16M px postprocess); fp16/SAM sidecar verification rejects symlinks.
   - Streaming multipart parsing (no whole-body Vec + field copy), independent
     form-overhead/field caps, body-read timeout, admission permits held until
     timed-out blocking work finishes, and `TCP_NODELAY` are implemented and
     covered by server tests.
-- **Tiny-model HTTP load test** (post-fix, release binary, `u2net_custom` with
+- **Tiny-model HTTP load test** (release binary, `u2net_custom` with
   checked-in 202-byte `tiny_u2net.onnx`, 2x2 PNG, concurrency 64,
   `--max-sessions 4`), offline local runs:
 
-  | Metric | Round-2 5,000 requests | Pre-pool 5,000 requests | Historical 500,000 soak (pre-fix) |
-  | --- | ---: | ---: | ---: |
-  | Successes / failures | 5,000 / 5,000, 0 | 5,000 / 5,000, 0 | 500,000 / 500,000, 0 |
-  | Throughput | **693.9 req/s** | 531.9 req/s | 358.9 req/s |
-  | Mean latency | 91.8 ms | 119.7 ms | 178.3 ms |
-  | p50 | 66.3 ms | 116.7 ms | 158.6 ms |
-  | p95 | 264.8 ms | 148.2 ms | 304.3 ms |
-  | p99 | 418.8 ms | 167.8 ms | 459.6 ms |
-  | Max | 735.0 ms | 233.2 ms | 1,952.0 ms |
+  | Metric | Round-3 default (fast path) | Pre-pool 5,000 | Round-2 pool (superseded) | Historical 500,000 soak (pre-fix) |
+  | --- | ---: | ---: | ---: | ---: |
+  | Successes / failures | 5,000 / 5,000, 0 | 5,000 / 5,000, 0 | 5,000 / 5,000, 0 | 500,000 / 500,000, 0 |
+  | Throughput | 407-427 req/s | 531.9 req/s | 693.9 req/s | 358.9 req/s |
+  | Mean latency | 149-156 ms | 119.7 ms | 91.8 ms | 178.3 ms |
+  | p50 | 141-143 ms | 116.7 ms | 66.3 ms | 158.6 ms |
+  | p95 | 228-257 ms | 148.2 ms | 264.8 ms | 304.3 ms |
+  | p99 | 261-336 ms | 167.8 ms | 418.8 ms | 459.6 ms |
+  | Max | 316-413 ms | 233.2 ms | 735.0 ms | 1,952.0 ms |
 
-  The 5,000-request runs and the historical 500,000-request pre-fix soak are
-  **not directly comparable**: they used different request counts, were run at
-  different times, and the 500k soak predates the fixes. The table is not a
-  controlled A/B speedup comparison. The round-2 tiny-model run shows higher
-  throughput and lower p50/mean with the replica pool, but higher p95/p99 tail
-  than the single-session run (lazy replica loading and pool wakeup contention
-  under 64-way concurrency). Every 200 response is checked for the 8-byte PNG
-  signature only (not a full PNG decode). This remains a stability/plumbing
-  soak with a tiny model, not a production-model throughput benchmark. Raw
-  reports are not committed; rerun `scripts/loadtest-1m.ps1` locally to
-  reproduce.
+  The round-3 tiny-model runs were measured while other host processes held
+  CPU load at 68-96%, so absolute throughput/latency are not directly
+  comparable to earlier idle-host runs; structurally, the default fast path
+  removes the round-2 pool's condvar wakeup tail regression (which measured
+  p95/p99 2-3.5x worse even with one replica). The 5,000-request runs and the
+  historical 500,000-request pre-fix soak are **not directly comparable**
+  (different request counts, times, and code revisions). Every 200 response is
+  checked for the 8-byte PNG signature only (not a full PNG decode). This
+  remains a stability/plumbing soak with a tiny model, not a production-model
+  throughput benchmark. Raw reports are not committed; rerun
+  `scripts/loadtest-1m.ps1` locally to reproduce.
 
 ## 3. Historical 500,000-request soak (2026-12-18, pre-fix)
 
