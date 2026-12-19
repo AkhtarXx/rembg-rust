@@ -885,7 +885,7 @@ impl OnnxSession {
             threads: options.threads.or_else(omp_num_threads),
             providers: options.providers.clone(),
         };
-        let model = OrtModel::load(path, &load_options)?;
+        let model = OrtModel::load_with_replicas(path, &load_options, options.session_replicas)?;
         Ok(Self {
             name: name.to_string(),
             model,

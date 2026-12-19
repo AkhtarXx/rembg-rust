@@ -1,6 +1,5 @@
 //! Thin wrapper around `ort` (ONNX Runtime) used by every local session.
 
-use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,36 +19,6 @@ const SMALL_MODEL_BYTES: u64 = 32 * 1024 * 1024;
 const MEDIUM_MODEL_BYTES: u64 = 250 * 1024 * 1024;
 const SMALL_MODEL_MAX_REPLICAS: usize = 4;
 const MEDIUM_MODEL_MAX_REPLICAS: usize = 2;
-
-thread_local! {
-    static REPLICA_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Run `f` with an explicit replica limit applied to local ONNX models loaded
-/// on this thread.
-///
-/// This is a narrow bridge for callers that create sessions through a factory
-/// which does not yet forward [`crate::session::SessionOptions::session_replicas`]
-/// into the ONNX loader. `None` leaves the automatic memory-aware policy in
-/// place.
-pub fn with_replica_override<T>(replicas: Option<usize>, f: impl FnOnce() -> T) -> T {
-    let Some(limit) = replicas else {
-        return f();
-    };
-    struct Restore(Option<usize>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REPLICA_OVERRIDE.with(|slot| slot.set(self.0));
-        }
-    }
-    let previous = REPLICA_OVERRIDE.with(|slot| slot.replace(Some(limit)));
-    let _restore = Restore(previous);
-    f()
-}
-
-fn replica_override() -> Option<usize> {
-    REPLICA_OVERRIDE.with(Cell::get)
-}
 
 fn available_parallelism() -> usize {
     std::thread::available_parallelism()
@@ -395,8 +364,7 @@ impl OrtModel {
 
     /// Load an ONNX model with an explicit replica limit.
     ///
-    /// `None` uses a scoped override installed with [`with_replica_override`]
-    /// if present, otherwise the memory-aware default policy from
+    /// `None` uses the memory-aware default policy from
     /// [`default_replica_count`].
     pub fn load_with_replicas(
         path: &Path,
@@ -417,7 +385,7 @@ impl OrtModel {
 
         let model_bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
         let parallelism = available_parallelism();
-        let max_replicas = match replicas.or_else(replica_override) {
+        let max_replicas = match replicas {
             Some(limit) => limit.max(1),
             None => default_replica_count(model_bytes, parallelism),
         };

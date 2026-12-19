@@ -760,8 +760,16 @@ impl SamSession {
             threads,
             providers: options.providers.clone(),
         };
-        let encoder = Arc::new(OrtModel::load(&encoder_path, &load_options)?);
-        let decoder = Arc::new(OrtModel::load(&decoder_path, &load_options)?);
+        let encoder = Arc::new(OrtModel::load_with_replicas(
+            &encoder_path,
+            &load_options,
+            options.session_replicas,
+        )?);
+        let decoder = Arc::new(OrtModel::load_with_replicas(
+            &decoder_path,
+            &load_options,
+            options.session_replicas,
+        )?);
         Ok(Self { encoder, decoder })
     }
 

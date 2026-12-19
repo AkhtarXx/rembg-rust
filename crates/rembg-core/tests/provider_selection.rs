@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use rembg_core::onnx::{
-    OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads, with_replica_override,
-};
+use rembg_core::onnx::{OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -143,14 +141,13 @@ fn explicit_replicas_are_lazy_and_concurrent_outputs_match() {
 }
 
 #[test]
-fn scoped_replica_override_applies_to_standard_load() {
+fn standard_load_uses_auto_replica_policy_and_stays_lazy() {
     let options = OrtLoadOptions {
         threads: Some(1),
         providers: vec!["CPUExecutionProvider".to_owned()],
     };
-    let model = with_replica_override(Some(2), || {
-        OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model")
-    });
-    assert_eq!(model.max_replicas(), 2);
+    let model =
+        OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model");
+    assert!(model.max_replicas() >= 1);
     assert_eq!(model.loaded_replicas(), 1);
 }

@@ -463,12 +463,7 @@ async fn run_build(
 
     tracing::debug!(model = %model, "building session");
     let log_model = model.clone();
-    let build_result = tokio::task::spawn_blocking(move || {
-        rembg_core::onnx::with_replica_override(options.session_replicas, || {
-            factory.create(&model, &options)
-        })
-    })
-    .await;
+    let build_result = tokio::task::spawn_blocking(move || factory.create(&model, &options)).await;
     drop(permit);
 
     let result = match build_result {

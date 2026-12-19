@@ -503,11 +503,13 @@ fn main() {
 }
 ```
 
-`threads` sets the ONNX Runtime intra/inter-op thread count; when unset,
+`threads` sets the ONNX Runtime intra-op thread count; when unset,
 `OMP_NUM_THREADS` is used if present. Requested execution providers require the
 matching `rembg-core` Cargo feature (`cuda`, `rocm`, `directml`, or `openvino`).
-If an accelerator is requested but cannot be loaded, rembg logs a warning and
-falls back to CPU.
+`ort-sys` 2.0.0-rc.15 has no prebuilt ROCm archive, so `--features rocm`
+requires supplying a compatible ONNX Runtime build (for example via
+`ORT_LIB_PATH`). If an accelerator is requested but cannot be loaded, rembg logs
+a warning and falls back to CPU.
 
 ## Save the image
 
