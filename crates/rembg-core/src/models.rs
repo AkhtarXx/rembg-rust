@@ -1,19 +1,24 @@
 //! Model registry, local ONNX sessions and session construction.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{DynamicImage, GrayImage, Luma};
 
+use crate::download::HashAlgorithm;
 use crate::error::{RembgError, Result};
 use crate::image_ops::{resize_mask_lanczos, resize_mask_nearest, resize_rgb};
 use crate::onnx::{OrtLoadOptions, OrtModel};
 use crate::session::{BoxSession, Mask, PredictOptions, Session, SessionOptions};
 
-const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-const HALF_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
-const UNIT_STD: [f32; 3] = [1.0, 1.0, 1.0];
+// Python `rembg` uses plain float literals (IEEE-754 f64) for these constants,
+// and NumPy computes the normalization lookup table in float64 before casting
+// to float32. Keep them as f64 so the lookup table matches bit-for-bit.
+const IMAGENET_MEAN: [f64; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f64; 3] = [0.229, 0.224, 0.225];
+const HALF_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+const UNIT_STD: [f64; 3] = [1.0, 1.0, 1.0];
 
 /// All registered model names, in the same order as the Python registry.
 pub const MODEL_NAMES: &[&str] = &[
@@ -97,8 +102,8 @@ pub struct ModelSpec {
     pub filename: &'static str,
     pub checksum: Option<&'static str>,
     pub input_size: u32,
-    pub mean: [f32; 3],
-    pub std: [f32; 3],
+    pub mean: [f64; 3],
+    pub std: [f64; 3],
     pub output: OutputMode,
     pub requires_model_path: bool,
 }
@@ -411,19 +416,14 @@ pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<Path
             // fp16 conversion: the converted file has no pinned checksum of
             // its own, so its trust root is the verified source model.
             let source = download_model("birefnet-general", options)?;
-            if let Some(existing) = crate::paths::resolve_existing(model_name, fname)
-                && std::fs::metadata(&existing)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-            {
-                return Ok(existing);
-            }
-
-            let target_dir = crate::paths::model_dir(model_name);
-            std::fs::create_dir_all(&target_dir)?;
-            let target = target_dir.join(fname);
-            // The converter writes a temporary file and persists it atomically,
-            // replacing any existing target without a fixed temp-name race.
-            crate::onnx_convert::convert_float_to_float16_file(&source, &target)?;
+            let target = crate::paths::resolve_existing(model_name, fname)
+                .unwrap_or_else(|| crate::paths::model_dir(model_name).join(fname));
+            // With verification enabled, require the cached target to match
+            // the SHA-256 recorded in its sidecar; tampered or unverified
+            // outputs are regenerated from the verified source checkpoint.
+            // Disabled verification keeps the legacy non-empty-file behavior.
+            let verify = !crate::paths::checksum_disabled();
+            ensure_fp16_converted(&source, &target, verify)?;
             return Ok(target);
         }
         _ => {}
@@ -466,6 +466,77 @@ pub fn download_model(model_name: &str, options: &SessionOptions) -> Result<Path
     Ok(crate::paths::model_dir(model_name).join(fname))
 }
 
+/// Sidecar path holding the SHA-256 digest of a converted fp16 model.
+fn fp16_checksum_path(target: &Path) -> PathBuf {
+    let mut path = target.as_os_str().to_os_string();
+    path.push(".sha256");
+    PathBuf::from(path)
+}
+
+/// Atomically write `<target>.sha256` with the converted model's digest.
+fn write_fp16_checksum_sidecar(target: &Path) -> Result<()> {
+    let digest = crate::download::file_hash(target, HashAlgorithm::Sha256)?;
+    let sidecar = fp16_checksum_path(target);
+    let parent = sidecar
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(digest.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&sidecar)
+        .map_err(|error| RembgError::Io(error.error))?;
+    Ok(())
+}
+
+/// Whether `target` exists, is non-empty, and matches its `.sha256` sidecar.
+fn fp16_sidecar_matches(target: &Path) -> Result<bool> {
+    let metadata = match std::fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(RembgError::Io(error)),
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(false);
+    }
+    let sidecar = fp16_checksum_path(target);
+    let expected = match std::fs::read_to_string(&sidecar) {
+        Ok(text) => text.trim().to_ascii_lowercase(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(RembgError::Io(error)),
+    };
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let actual = crate::download::file_hash(target, HashAlgorithm::Sha256)?;
+    Ok(actual.eq_ignore_ascii_case(&expected))
+}
+
+/// Ensure the cached fp16 model at `target` is present and, when verification
+/// is enabled, matches the digest recorded in its sidecar.
+///
+/// The converter writes a temporary file and persists it atomically, replacing
+/// any existing target without a fixed temp-name race.
+fn ensure_fp16_converted(source: &Path, target: &Path, verify_sidecar: bool) -> Result<()> {
+    if verify_sidecar {
+        if fp16_sidecar_matches(target)? {
+            return Ok(());
+        }
+    } else if std::fs::metadata(target)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::onnx_convert::convert_float_to_float16_file(source, target)?;
+    if verify_sidecar {
+        write_fp16_checksum_sidecar(target)?;
+    }
+    Ok(())
+}
+
 /// Create a new session for `model_name`.
 pub fn new_session(model_name: &str, options: &SessionOptions) -> Result<BoxSession> {
     match model_name {
@@ -503,8 +574,8 @@ pub fn new_session(model_name: &str, options: &SessionOptions) -> Result<BoxSess
 /// value (`max(peak, 1e-6)`), then `(value - mean) / std` per channel.
 pub fn normalize_image(
     image: &DynamicImage,
-    mean: [f32; 3],
-    std: [f32; 3],
+    mean: [f64; 3],
+    std: [f64; 3],
     width: u32,
     height: u32,
 ) -> Vec<f32> {
@@ -512,24 +583,28 @@ pub fn normalize_image(
         return Vec::new();
     }
 
-    let rgb = image.to_rgb8();
+    let converted;
+    let rgb = if let Some(rgb) = image.as_rgb8() {
+        rgb
+    } else {
+        converted = crate::image_ops::to_rgb8(image);
+        &converted
+    };
+    let resized;
     let resized = if rgb.dimensions() == (width, height) {
         rgb
     } else {
-        resize_rgb(&rgb, width, height)
+        resized = resize_rgb(rgb, width, height);
+        &resized
     };
 
-    let peak = resized
-        .pixels()
-        .flat_map(|pixel| pixel.0)
-        .max()
-        .unwrap_or(0);
+    let peak = resized.as_raw().iter().copied().max().unwrap_or(0);
     let denom = f64::from(peak).max(1e-6);
 
     let mut lookups = [[0.0f32; 256]; 3];
     for c in 0..3 {
-        let channel_mean = f64::from(mean[c]);
-        let channel_std = f64::from(std[c]);
+        let channel_mean = mean[c];
+        let channel_std = std[c];
         for (value, slot) in lookups[c].iter_mut().enumerate() {
             let level = value as f64 / denom;
             *slot = ((level - channel_mean) / channel_std) as f32;
@@ -538,10 +613,10 @@ pub fn normalize_image(
 
     let plane = (width as usize) * (height as usize);
     let mut tensor = vec![0.0f32; 3 * plane];
-    for (index, pixel) in resized.pixels().enumerate() {
-        for c in 0..3 {
-            tensor[c * plane + index] = lookups[c][pixel.0[c] as usize];
-        }
+    for (index, pixel) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
+        tensor[index] = lookups[0][usize::from(pixel[0])];
+        tensor[plane + index] = lookups[1][usize::from(pixel[1])];
+        tensor[2 * plane + index] = lookups[2][usize::from(pixel[2])];
     }
     tensor
 }
@@ -838,5 +913,82 @@ impl Session for OnnxSession {
             image.height(),
             options,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    fn fp16_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx/tiny_fp16_source.onnx")
+    }
+
+    #[test]
+    fn fp16_sidecar_detects_tampering_and_reconverts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.onnx");
+        std::fs::copy(fp16_fixture(), &source).expect("copy fixture");
+        let target = dir.path().join("converted.onnx");
+
+        ensure_fp16_converted(&source, &target, true).expect("initial conversion");
+        assert!(fp16_sidecar_matches(&target).expect("verify initial target"));
+        let sidecar = fp16_checksum_path(&target);
+        assert_eq!(sidecar, dir.path().join("converted.onnx.sha256"));
+        let expected_digest = crate::download::file_hash(&target, HashAlgorithm::Sha256)
+            .expect("hash converted target");
+        assert_eq!(expected_digest.len(), 64);
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).expect("read sidecar"),
+            expected_digest
+        );
+        let original = std::fs::read(&target).expect("read target");
+
+        // A verified cache hit is reused without rewriting the target.
+        ensure_fp16_converted(&source, &target, true).expect("reuse verified");
+        assert_eq!(
+            std::fs::read(&target).expect("read reused target"),
+            original
+        );
+
+        // A tampered target is rejected and regenerated from the source.
+        std::fs::write(&target, b"tampered target").expect("tamper target");
+        assert!(!fp16_sidecar_matches(&target).expect("tampered target check"));
+        ensure_fp16_converted(&source, &target, true).expect("reconvert target");
+        assert_eq!(std::fs::read(&target).expect("read reconverted"), original);
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).expect("read rewritten sidecar"),
+            expected_digest
+        );
+        assert!(fp16_sidecar_matches(&target).expect("verify reconverted"));
+
+        // A tampered sidecar is rejected and rewritten.
+        std::fs::write(&sidecar, "0".repeat(64)).expect("tamper sidecar");
+        assert!(!fp16_sidecar_matches(&target).expect("tampered sidecar check"));
+        ensure_fp16_converted(&source, &target, true).expect("rewrite sidecar");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).expect("read rewritten sidecar"),
+            expected_digest
+        );
+
+        // A missing sidecar is rejected and recreated.
+        std::fs::remove_file(&sidecar).expect("remove sidecar");
+        assert!(!fp16_sidecar_matches(&target).expect("missing sidecar check"));
+        ensure_fp16_converted(&source, &target, true).expect("recreate sidecar");
+        assert!(fp16_sidecar_matches(&target).expect("verify recreated sidecar"));
+
+        // With verification disabled, an existing non-empty target is kept
+        // as-is (legacy behavior) and no sidecar is required.
+        let disabled_target = dir.path().join("disabled.onnx");
+        std::fs::write(&disabled_target, b"existing").expect("write disabled target");
+        ensure_fp16_converted(&source, &disabled_target, false).expect("disabled reuse");
+        assert_eq!(
+            std::fs::read(&disabled_target).expect("read disabled target"),
+            b"existing"
+        );
+        assert!(!fp16_checksum_path(&disabled_target).exists());
     }
 }

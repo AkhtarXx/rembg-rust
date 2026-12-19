@@ -1,6 +1,11 @@
 //! Morphological operations, trimap creation and mask post-processing.
 
 use image::GrayImage;
+use rayon::prelude::*;
+
+/// Images with at least this many pixels parallelize row processing. Smaller
+/// images stay sequential to avoid Rayon scheduling overhead.
+const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
 
 /// Erosion footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,19 +308,31 @@ fn reflected_offset_maps(
 }
 
 fn grey_erosion(source: &[u8], width: usize, height: usize, offsets: &[(isize, isize)]) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let mut output = vec![0u8; width * height];
     let count = offsets.len();
     let (rows, columns) = reflected_offset_maps(width, height, offsets);
-    for y in 0..height {
+    let compute_row = |y: usize, out_row: &mut [u8]| {
         let row_bases = &rows[y * count..(y + 1) * count];
-        let out_row = y * width;
-        for x in 0..width {
+        for (x, out) in out_row.iter_mut().enumerate() {
             let xs = &columns[x * count..(x + 1) * count];
             let mut value = u8::MAX;
             for j in 0..count {
                 value = value.min(source[row_bases[j] + xs[j]]);
             }
-            output[out_row + x] = value;
+            *out = value;
+        }
+    };
+    if width * height >= PARALLEL_PIXEL_THRESHOLD {
+        output
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(y, out_row)| compute_row(y, out_row));
+    } else {
+        for (y, out_row) in output.chunks_mut(width).enumerate() {
+            compute_row(y, out_row);
         }
     }
     output
@@ -327,19 +344,31 @@ fn grey_dilation(
     height: usize,
     offsets: &[(isize, isize)],
 ) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let mut output = vec![0u8; width * height];
     let count = offsets.len();
     let (rows, columns) = reflected_offset_maps(width, height, offsets);
-    for y in 0..height {
+    let compute_row = |y: usize, out_row: &mut [u8]| {
         let row_bases = &rows[y * count..(y + 1) * count];
-        let out_row = y * width;
-        for x in 0..width {
+        for (x, out) in out_row.iter_mut().enumerate() {
             let xs = &columns[x * count..(x + 1) * count];
             let mut value = 0u8;
             for j in 0..count {
                 value = value.max(source[row_bases[j] + xs[j]]);
             }
-            output[out_row + x] = value;
+            *out = value;
+        }
+    };
+    if width * height >= PARALLEL_PIXEL_THRESHOLD {
+        output
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(y, out_row)| compute_row(y, out_row));
+    } else {
+        for (y, out_row) in output.chunks_mut(width).enumerate() {
+            compute_row(y, out_row);
         }
     }
     output
@@ -359,54 +388,124 @@ fn gaussian_kernel(sigma: f64, radius: usize) -> Vec<f64> {
     weights
 }
 
+struct GaussianPlan {
+    kernel: Vec<f64>,
+    y_rows: Vec<usize>,
+    x_indices: Vec<usize>,
+}
+
+impl GaussianPlan {
+    fn new(width: usize, height: usize) -> Self {
+        // SciPy defaults: sigma = 2, truncate = 4.0, radius = int(4 * 2 + 0.5) = 8.
+        let kernel = gaussian_kernel(2.0, 8);
+        let radius = kernel.len() / 2;
+        let kernel_len = kernel.len();
+        let mut y_rows = vec![0usize; height * kernel_len];
+        for y in 0..height {
+            for k in 0..kernel_len {
+                let sy = reflect_index(y as isize + k as isize - radius as isize, height);
+                y_rows[y * kernel_len + k] = sy * width;
+            }
+        }
+        let mut x_indices = vec![0usize; width * kernel_len];
+        for x in 0..width {
+            for k in 0..kernel_len {
+                let sx = reflect_index(x as isize + k as isize - radius as isize, width);
+                x_indices[x * kernel_len + k] = sx;
+            }
+        }
+        Self {
+            kernel,
+            y_rows,
+            x_indices,
+        }
+    }
+
+    fn vertical(&self, source: &[u8], width: usize, height: usize) -> Vec<f64> {
+        let kernel_len = self.kernel.len();
+        let mut vertical = vec![0.0f64; width * height];
+        let compute_row = |y: usize, out_row: &mut [f64]| {
+            let row_bases = &self.y_rows[y * kernel_len..(y + 1) * kernel_len];
+            for (x, out) in out_row.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for (k, &weight) in self.kernel.iter().enumerate() {
+                    sum += weight * f64::from(source[row_bases[k] + x]);
+                }
+                *out = sum;
+            }
+        };
+        if width * height >= PARALLEL_PIXEL_THRESHOLD {
+            vertical
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, out_row)| compute_row(y, out_row));
+        } else {
+            for (y, out_row) in vertical.chunks_mut(width).enumerate() {
+                compute_row(y, out_row);
+            }
+        }
+        vertical
+    }
+
+    fn horizontal_into<T: Send>(
+        &self,
+        vertical: &[f64],
+        width: usize,
+        height: usize,
+        output: &mut [T],
+        map: impl Fn(f64) -> T + Sync,
+    ) {
+        let kernel_len = self.kernel.len();
+        let map = &map;
+        let compute_row = |y: usize, out_row: &mut [T]| {
+            let row = y * width;
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let xs = &self.x_indices[x * kernel_len..(x + 1) * kernel_len];
+                let mut sum = 0.0;
+                for (k, &weight) in self.kernel.iter().enumerate() {
+                    sum += weight * vertical[row + xs[k]];
+                }
+                *slot = map(sum);
+            }
+        };
+        if width * height >= PARALLEL_PIXEL_THRESHOLD {
+            output
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, out_row)| compute_row(y, out_row));
+        } else {
+            for (y, out_row) in output.chunks_mut(width).enumerate() {
+                compute_row(y, out_row);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn gaussian_blur(source: &[u8], width: usize, height: usize) -> Vec<f64> {
-    // SciPy defaults: sigma = 2, truncate = 4.0, radius = int(4 * 2 + 0.5) = 8.
-    let kernel = gaussian_kernel(2.0, 8);
-    let radius = kernel.len() / 2;
-    let kernel_len = kernel.len();
-    let input: Vec<f64> = source.iter().map(|&value| f64::from(value)).collect();
-    let mut vertical = vec![0.0f64; width * height];
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let plan = GaussianPlan::new(width, height);
+    let vertical = plan.vertical(source, width, height);
     let mut horizontal = vec![0.0f64; width * height];
-
-    let mut y_rows = vec![0usize; height * kernel_len];
-    for y in 0..height {
-        for k in 0..kernel_len {
-            let sy = reflect_index(y as isize + k as isize - radius as isize, height);
-            y_rows[y * kernel_len + k] = sy * width;
-        }
-    }
-    for y in 0..height {
-        let row_bases = &y_rows[y * kernel_len..(y + 1) * kernel_len];
-        let row = y * width;
-        for x in 0..width {
-            let mut sum = 0.0;
-            for (k, &weight) in kernel.iter().enumerate() {
-                sum += weight * input[row_bases[k] + x];
-            }
-            vertical[row + x] = sum;
-        }
-    }
-
-    let mut x_indices = vec![0usize; width * kernel_len];
-    for x in 0..width {
-        for k in 0..kernel_len {
-            let sx = reflect_index(x as isize + k as isize - radius as isize, width);
-            x_indices[x * kernel_len + k] = sx;
-        }
-    }
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let xs = &x_indices[x * kernel_len..(x + 1) * kernel_len];
-            let mut sum = 0.0;
-            for (k, &weight) in kernel.iter().enumerate() {
-                sum += weight * vertical[row + xs[k]];
-            }
-            horizontal[row + x] = sum;
-        }
-    }
-
+    plan.horizontal_into(&vertical, width, height, &mut horizontal, |value| value);
     horizontal
+}
+
+/// Gaussian blur followed by the `< 127 -> 0 else 255` threshold, without
+/// materializing the horizontal float buffer.
+fn gaussian_blur_thresholded(source: &[u8], width: usize, height: usize) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let plan = GaussianPlan::new(width, height);
+    let vertical = plan.vertical(source, width, height);
+    let mut output = vec![0u8; width * height];
+    plan.horizontal_into(&vertical, width, height, &mut output, |value| {
+        if value < 127.0 { 0 } else { 255 }
+    });
+    output
 }
 
 /// Post-process a mask: grey opening, Gaussian blur (sigma 2), threshold at 127.
@@ -420,11 +519,7 @@ pub fn post_process_mask(mask: &GrayImage) -> GrayImage {
 
     let eroded = grey_erosion(mask.as_raw(), width_usize, height_usize, &CROSS_OFFSETS);
     let opened = grey_dilation(&eroded, width_usize, height_usize, &CROSS_OFFSETS);
-    let blurred = gaussian_blur(&opened, width_usize, height_usize);
-    let output: Vec<u8> = blurred
-        .iter()
-        .map(|&value| if value < 127.0 { 0 } else { 255 })
-        .collect();
+    let output = gaussian_blur_thresholded(&opened, width_usize, height_usize);
 
     gray_from_buffer(width, height, output)
 }
@@ -551,5 +646,33 @@ mod tests {
             let expected_bits: Vec<u64> = expected.iter().map(|value| value.to_bits()).collect();
             assert_eq!(actual_bits, expected_bits);
         }
+    }
+
+    #[test]
+    fn parallel_paths_match_sequential_reference_on_512x512() {
+        let (width, height) = (512usize, 512usize);
+        let mut rng = TestRng::new(0x51A2);
+        let source: Vec<u8> = (0..width * height).map(|_| rng.next_u8()).collect();
+
+        let eroded = grey_erosion(&source, width, height, &CROSS_OFFSETS);
+        let expected_eroded = reference_grey_erosion(&source, width, height, &CROSS_OFFSETS);
+        assert_eq!(eroded, expected_eroded);
+
+        let dilated = grey_dilation(&source, width, height, &CROSS_OFFSETS);
+        let expected_dilated = reference_grey_dilation(&source, width, height, &CROSS_OFFSETS);
+        assert_eq!(dilated, expected_dilated);
+
+        let actual = gaussian_blur(&source, width, height);
+        let expected = reference_gaussian_blur(&source, width, height);
+        let actual_bits: Vec<u64> = actual.iter().map(|value| value.to_bits()).collect();
+        let expected_bits: Vec<u64> = expected.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(actual_bits, expected_bits);
+
+        let thresholded = gaussian_blur_thresholded(&source, width, height);
+        let expected_thresholded: Vec<u8> = expected
+            .iter()
+            .map(|&value| if value < 127.0 { 0 } else { 255 })
+            .collect();
+        assert_eq!(thresholded, expected_thresholded);
     }
 }

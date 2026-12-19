@@ -404,6 +404,100 @@ fn sixteen_bit_png_remove_bytes_preserves_tones() {
 }
 
 #[test]
+fn sixteen_bit_rgb_rgba_and_la_cutouts_use_high_bytes() {
+    let rgb16 = DynamicImage::ImageRgb16(
+        ImageBuffer::from_raw(2, 1, vec![0, 255, 257, 40_000, 65_280, 65_535])
+            .expect("RGB16 image"),
+    );
+    let rgba16 = DynamicImage::ImageRgba16(
+        ImageBuffer::from_raw(2, 1, vec![0, 255, 257, 65_280, 40_000, 65_280, 65_535, 255])
+            .expect("RGBA16 image"),
+    );
+    let la16 = DynamicImage::ImageLumaA16(
+        ImageBuffer::from_raw(2, 1, vec![0, 65_280, 40_000, 255]).expect("LA16 image"),
+    );
+
+    let full_mask = GrayImage::from_pixel(2, 1, Luma([255]));
+    let session = RecordingSession::new(vec![full_mask]);
+
+    // Default naive cutout with mask 255 is the identity on RGBA, so the
+    // high-byte alpha of RGBA16/LA16 must survive.
+    let cases: [(&DynamicImage, Vec<[u8; 4]>, Vec<[u8; 4]>); 3] = [
+        (
+            &rgb16,
+            vec![[0, 0, 1, 255], [156, 255, 255, 255]],
+            vec![[0, 0, 1, 255], [156, 255, 255, 255]],
+        ),
+        (
+            &rgba16,
+            vec![[0, 0, 1, 255], [156, 255, 255, 0]],
+            vec![[0, 0, 1, 255], [156, 255, 255, 255]],
+        ),
+        (
+            &la16,
+            vec![[0, 0, 0, 255], [156, 156, 156, 0]],
+            vec![[0, 0, 0, 255], [156, 156, 156, 255]],
+        ),
+    ];
+    for (input, naive_expected, putalpha_expected) in cases {
+        let out =
+            remove_image(input, &session, &RemoveOptions::default()).expect("naive remove_image");
+        assert_eq!(rgba_pixels(&out), naive_expected);
+
+        let mut options = RemoveOptions::default();
+        options.putalpha = true;
+        let out = remove_image(input, &session, &options).expect("putalpha remove_image");
+        assert_eq!(rgba_pixels(&out), putalpha_expected);
+    }
+
+    // The model input is converted to the corresponding 8-bit high-byte form.
+    let out = remove_image(&rgb16, &session, &RemoveOptions::default()).expect("rgb16 remove");
+    assert!(matches!(out, DynamicImage::ImageRgba8(_)));
+    match session.seen() {
+        DynamicImage::ImageRgb8(rgb) => assert_eq!(
+            rgb.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(),
+            vec![[0, 0, 1], [156, 255, 255]]
+        ),
+        other => panic!("expected Rgb8 model input, got {other:?}"),
+    }
+    remove_image(&rgba16, &session, &RemoveOptions::default()).expect("rgba16 remove");
+    match session.seen() {
+        DynamicImage::ImageRgba8(rgba) => assert_eq!(
+            rgba.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(),
+            vec![[0, 0, 1, 255], [156, 255, 255, 0]]
+        ),
+        other => panic!("expected Rgba8 model input, got {other:?}"),
+    }
+    remove_image(&la16, &session, &RemoveOptions::default()).expect("la16 remove");
+    match session.seen() {
+        DynamicImage::ImageLumaA8(la) => assert_eq!(
+            la.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(),
+            vec![[0, 255], [156, 0]]
+        ),
+        other => panic!("expected LumaA8 model input, got {other:?}"),
+    }
+
+    // End-to-end 16-bit RGB PNG round trip uses the same high-byte conversion.
+    let png = encode_png(&rgb16).expect("encode RGB16 PNG");
+    let mut options = RemoveOptions::default();
+    options.putalpha = true;
+    let out_bytes = remove_bytes(&png, &session, &options).expect("remove RGB16 PNG");
+    let decoded = load_image(&out_bytes).expect("decode output PNG");
+    assert_eq!(
+        rgba_pixels(&decoded),
+        vec![[0, 0, 1, 255], [156, 255, 255, 255]]
+    );
+
+    // Without masks the original 16-bit image is returned unchanged.
+    for input in [&rgb16, &rgba16, &la16] {
+        let out = remove_image(input, &NoMaskSession, &RemoveOptions::default())
+            .expect("no-mask fallback");
+        assert_eq!(out.color(), input.color());
+        assert_eq!(out.as_bytes(), input.as_bytes());
+    }
+}
+
+#[test]
 fn no_mask_returns_original_sixteen_bit_image() {
     let input = gray16_samples();
     let out =

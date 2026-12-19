@@ -39,6 +39,33 @@ pub struct BCommand {
     pub output_specifier: Option<String>,
 }
 
+const MAX_FRAME_DIMENSION: i64 = 32_768;
+const MAX_FRAME_PIXELS: u64 = 64_000_000;
+
+fn parse_frame_dimensions(image_width: i64, image_height: i64) -> Result<(u32, u32), CliError> {
+    if image_width < 1 || image_height < 1 {
+        return Err(CliError::usage(
+            "image_width and image_height must be at least 1",
+        ));
+    }
+    if image_width > MAX_FRAME_DIMENSION || image_height > MAX_FRAME_DIMENSION {
+        return Err(CliError::usage(format!(
+            "image_width and image_height must be at most {MAX_FRAME_DIMENSION}"
+        )));
+    }
+    let width =
+        u32::try_from(image_width).map_err(|_| CliError::usage("image_width is too large"))?;
+    let height =
+        u32::try_from(image_height).map_err(|_| CliError::usage("image_height is too large"))?;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_FRAME_PIXELS {
+        return Err(CliError::usage(format!(
+            "image_width * image_height must be at most {MAX_FRAME_PIXELS} pixels"
+        )));
+    }
+    Ok((width, height))
+}
+
 impl BCommand {
     pub fn run(self) -> Result<(), CliError> {
         // Validate extras, model and bgcolor before any session or output.
@@ -48,16 +75,7 @@ impl BCommand {
             &self.processing,
         )?;
 
-        if self.image_width < 1 || self.image_height < 1 {
-            return Err(CliError::usage(
-                "image_width and image_height must be at least 1",
-            ));
-        }
-
-        let width = u32::try_from(self.image_width)
-            .map_err(|_| CliError::usage("image_width is too large"))?;
-        let height = u32::try_from(self.image_height)
-            .map_err(|_| CliError::usage("image_height is too large"))?;
+        let (width, height) = parse_frame_dimensions(self.image_width, self.image_height)?;
         let frame_len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(3))
@@ -135,5 +153,45 @@ impl BCommand {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_dimensions_are_capped_before_allocation() {
+        let (width, height) = parse_frame_dimensions(4, 2).ok().expect("valid dimensions");
+        assert_eq!((width, height), (4, 2));
+        let (width, height) = parse_frame_dimensions(8000, 8000)
+            .ok()
+            .expect("pixel cap boundary is valid");
+        assert_eq!((width, height), (8000, 8000));
+        let (width, height) = parse_frame_dimensions(32_768, 1)
+            .ok()
+            .expect("dimension cap boundary is valid");
+        assert_eq!((width, height), (32_768, 1));
+
+        let cases = [
+            (0, 2, "at least 1"),
+            (4, 0, "at least 1"),
+            (-2, 2, "at least 1"),
+            (32_769, 1, "at most 32768"),
+            (1, 32_769, "at most 32768"),
+            (10_000, 10_000, "64000000"),
+            (32_768, 32_768, "64000000"),
+            (i64::MAX, i64::MAX, "at most 32768"),
+        ];
+        for (width, height, needle) in cases {
+            let error = parse_frame_dimensions(width, height)
+                .err()
+                .expect("invalid dimensions must be rejected");
+            assert_eq!(error.exit_code(), 2, "{width}x{height}");
+            assert!(
+                error.to_string().contains(needle),
+                "{width}x{height}: {error}"
+            );
+        }
     }
 }

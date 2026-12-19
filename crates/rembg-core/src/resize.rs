@@ -420,19 +420,35 @@ pub fn resize_gray_nearest(image: &GrayImage, width: u32, height: u32) -> GrayIm
 
     let src = image.as_raw();
     let mut out = vec![0u8; out_w * out_h];
+    let mut ymap = vec![None; out_h];
     let mut yo = a4 * 0.5;
-    for y in 0..out_h {
+    for slot in &mut ymap {
         let yi = coord(yo);
         if yi >= 0 && yi < in_h as i64 {
-            let in_row = &src[yi as usize * in_w..(yi as usize + 1) * in_w];
-            let out_row = &mut out[y * out_w..(y + 1) * out_w];
+            *slot = Some(yi as usize);
+        }
+        yo += a4;
+    }
+    let compute_row = |y: usize, out_row: &mut [u8]| {
+        if let Some(yi) = ymap[y] {
+            let in_row = &src[yi * in_w..(yi + 1) * in_w];
             for (x, &maybe_xi) in xmap.iter().enumerate() {
                 if let Some(xi) = maybe_xi {
                     out_row[x] = in_row[xi];
                 }
             }
         }
-        yo += a4;
+    };
+    let parallel =
+        in_w * in_h >= PARALLEL_PIXEL_THRESHOLD && out_w * out_h >= PARALLEL_PIXEL_THRESHOLD;
+    if parallel {
+        out.par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(y, out_row)| compute_row(y, out_row));
+    } else {
+        for (y, out_row) in out.chunks_mut(out_w).enumerate() {
+            compute_row(y, out_row);
+        }
     }
     to_gray_image(out, width, height)
 }

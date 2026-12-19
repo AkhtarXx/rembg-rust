@@ -9,10 +9,10 @@ use rembg_core::onnx::provider_fallback_warning;
 use rembg_core::session::{PredictOptions, Session, SessionOptions};
 
 const BASE_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
-const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-const HALF_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
-const UNIT_STD: [f32; 3] = [1.0, 1.0, 1.0];
+const IMAGENET_MEAN: [f64; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f64; 3] = [0.229, 0.224, 0.225];
+const HALF_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+const UNIT_STD: [f64; 3] = [1.0, 1.0, 1.0];
 
 const EXPECTED_NAMES: &[&str] = &[
     "birefnet-general",
@@ -68,8 +68,7 @@ fn normalize_matches_per_pixel_arithmetic() {
             for y in 0..8usize {
                 for x in 0..32usize {
                     let value = f64::from(image.get_pixel(x as u32, y as u32).0[c]);
-                    let normalized =
-                        ((value / denom - f64::from(mean[c])) / f64::from(std[c])) as f32;
+                    let normalized = ((value / denom - mean[c]) / std[c]) as f32;
                     expected.push(normalized);
                 }
             }
@@ -124,8 +123,8 @@ struct ExpectedSpec {
     filename: &'static str,
     checksum: &'static str,
     input_size: u32,
-    mean: [f32; 3],
-    std: [f32; 3],
+    mean: [f64; 3],
+    std: [f64; 3],
     output: OutputMode,
 }
 

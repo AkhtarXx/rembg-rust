@@ -7,17 +7,23 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use image::{DynamicImage, GrayAlphaImage, GrayImage, ImageBuffer, Luma, Rgb, RgbImage, RgbaImage};
+use image::{
+    DynamicImage, GrayAlphaImage, GrayImage, ImageBuffer, Luma, LumaA, Rgb, RgbImage, Rgba,
+    RgbaImage,
+};
 use rembg_core::error::RembgError;
 use rembg_core::image_ops::{
-    encode_png, load_image, load_image_no_orientation, resize_mask_bilinear, resize_mask_lanczos,
-    resize_mask_nearest, resize_rgb, resize_rgb_bilinear, to_luma8_pillow,
+    encode_png, extract_alpha, load_image, load_image_no_orientation, prepare_model_image,
+    resize_mask_bilinear, resize_mask_lanczos, resize_mask_nearest, resize_rgb,
+    resize_rgb_bilinear, to_luma8_pillow, to_rgb8, to_rgba8,
 };
 use rembg_core::models::{
-    OutputMode, file_matches_checksum, postprocess_output, resolve_existing_verified,
+    OutputMode, file_matches_checksum, normalize_image, postprocess_output,
+    resolve_existing_verified,
 };
 use rembg_core::remote::withoutbg::WithoutBgSession;
 use rembg_core::session::{PredictOptions, Session, SessionOptions};
+use sha2::{Digest, Sha256};
 
 const RGB_INPUT: &[u8] = &[
     3, 7, 11, 44, 20, 40, 85, 33, 69, 126, 46, 98, 167, 59, 127, 208, 72, 156, 20, 60, 42, 61, 73,
@@ -323,6 +329,215 @@ fn to_luma8_pillow_matches_pillow_conversions() {
             .as_slice(),
         LUMA_RGB16_EXPECTED
     );
+}
+
+fn tensor_sha256(tensor: &[f32]) -> String {
+    let bytes: Vec<u8> = tensor
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+#[test]
+fn normalize_image_matches_numpy_f64_lookup_golden() {
+    // Generated offline with NumPy using Python rembg's f64 constants:
+    //   levels = np.arange(256, dtype=np.float64) / max(pixels.max(), 1e-6)
+    //   lookup = ((levels - mean[c]) / std[c]).astype(np.float32)
+    // Input pixels: R=x, G=255-x, B=(x*73+11)%256 for x in 0..256.
+    let mean = [0.485_f64, 0.456, 0.406];
+    let std = [0.229_f64, 0.224, 0.225];
+    let mut image = RgbImage::new(256, 1);
+    for x in 0..256u32 {
+        let b = ((x * 73 + 11) % 256) as u8;
+        image.put_pixel(x, 0, Rgb([x as u8, (255 - x) as u8, b]));
+    }
+    let tensor = normalize_image(&DynamicImage::ImageRgb8(image.clone()), mean, std, 256, 1);
+    assert_eq!(tensor.len(), 3 * 256);
+    assert_eq!(
+        tensor_sha256(&tensor),
+        "6ce196ef3995f86c25cbf3c56cf695cca4fe688a9848c8058490caa16c765bb8"
+    );
+    // These entries differ by 1 ULP from the old f32-promoted constants.
+    assert_eq!(tensor[6].to_bits(), 0xc000_f84e);
+    assert_eq!(tensor[256 + 255].to_bits(), 0xc002_4925);
+
+    // Peak 127: levels are still value / 127.0 as in BaseSession.normalize.
+    let mut image = RgbImage::new(256, 1);
+    for x in 0..256u32 {
+        let r = (x % 128) as u8;
+        let g = ((255 - x) % 128) as u8;
+        let b = (((x * 73 + 11) % 256) % 128) as u8;
+        image.put_pixel(x, 0, Rgb([r, g, b]));
+    }
+    let tensor = normalize_image(&DynamicImage::ImageRgb8(image), mean, std, 256, 1);
+    assert_eq!(
+        tensor_sha256(&tensor),
+        "9eaf7b97a510afd7a3d6435033e97189cd3cc118ac17251046c21c4f0e6ad2fd"
+    );
+}
+
+#[test]
+fn sixteen_bit_conversions_use_high_bytes_like_pillow() {
+    const VALUES: [u16; 8] = [0, 255, 256, 257, 32_768, 40_000, 65_280, 65_535];
+    const HIGH: [u8; 8] = [0, 0, 1, 1, 128, 156, 255, 255];
+
+    let luma16 =
+        ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(8, 1, VALUES.to_vec()).expect("Luma16 input");
+    let luma16 = DynamicImage::ImageLuma16(luma16);
+    let expected_rgb: Vec<[u8; 3]> = HIGH.iter().map(|&v| [v, v, v]).collect();
+    assert_eq!(
+        to_rgb8(&luma16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_rgb
+    );
+    assert_eq!(
+        to_rgba8(&luma16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        HIGH.iter().map(|&v| [v, v, v, 255]).collect::<Vec<_>>()
+    );
+    assert!(extract_alpha(&luma16).as_raw().iter().all(|&v| v == 255));
+    match prepare_model_image(&luma16) {
+        DynamicImage::ImageLuma8(gray) => assert_eq!(gray.as_raw().as_slice(), HIGH),
+        other => panic!("expected Luma8, got {other:?}"),
+    }
+
+    let la16 = ImageBuffer::<LumaA<u16>, Vec<u16>>::from_fn(8, 1, |x, _| {
+        LumaA([VALUES[x as usize], VALUES[7 - x as usize]])
+    });
+    let la16 = DynamicImage::ImageLumaA16(la16);
+    let expected_la_rgb: Vec<[u8; 3]> = HIGH.iter().map(|&v| [v, v, v]).collect();
+    assert_eq!(
+        to_rgb8(&la16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_la_rgb
+    );
+    let expected_la_rgba: Vec<[u8; 4]> = (0..8)
+        .map(|x| {
+            let g = HIGH[x];
+            let a = HIGH[7 - x];
+            [g, g, g, a]
+        })
+        .collect();
+    assert_eq!(
+        to_rgba8(&la16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_la_rgba
+    );
+    let expected_alpha: Vec<u8> = (0..8).map(|x| HIGH[7 - x]).collect();
+    assert_eq!(extract_alpha(&la16).as_raw().as_slice(), expected_alpha);
+    match prepare_model_image(&la16) {
+        DynamicImage::ImageLumaA8(la) => {
+            let raw: Vec<u8> = (0..8).flat_map(|x| [HIGH[x], HIGH[7 - x]]).collect();
+            assert_eq!(la.as_raw().as_slice(), raw.as_slice());
+        }
+        other => panic!("expected LumaA8, got {other:?}"),
+    }
+
+    let rgb16 = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(8, 1, |x, _| {
+        let i = x as usize;
+        Rgb([VALUES[i], VALUES[(i + 1) % 8], VALUES[(i + 2) % 8]])
+    });
+    let rgb16 = DynamicImage::ImageRgb16(rgb16);
+    let expected_rgb16_rgb: Vec<[u8; 3]> = (0..8)
+        .map(|i| {
+            let i = i as usize;
+            [HIGH[i], HIGH[(i + 1) % 8], HIGH[(i + 2) % 8]]
+        })
+        .collect();
+    assert_eq!(
+        to_rgb8(&rgb16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_rgb16_rgb
+    );
+    let expected_rgb16_rgba: Vec<[u8; 4]> = expected_rgb16_rgb
+        .iter()
+        .map(|&[r, g, b]| [r, g, b, 255])
+        .collect();
+    assert_eq!(
+        to_rgba8(&rgb16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_rgb16_rgba
+    );
+    assert!(extract_alpha(&rgb16).as_raw().iter().all(|&v| v == 255));
+    match prepare_model_image(&rgb16) {
+        DynamicImage::ImageRgb8(rgb) => assert_eq!(
+            rgb.pixels().map(|p| p.0).collect::<Vec<_>>(),
+            expected_rgb16_rgb
+        ),
+        other => panic!("expected Rgb8, got {other:?}"),
+    }
+
+    let rgba16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_fn(8, 1, |x, _| {
+        let i = x as usize;
+        Rgba([
+            VALUES[i],
+            VALUES[(i + 1) % 8],
+            VALUES[(i + 2) % 8],
+            VALUES[(i + 3) % 8],
+        ])
+    });
+    let rgba16 = DynamicImage::ImageRgba16(rgba16);
+    let expected_rgba16: Vec<[u8; 4]> = (0..8)
+        .map(|i| {
+            let i = i as usize;
+            [
+                HIGH[i],
+                HIGH[(i + 1) % 8],
+                HIGH[(i + 2) % 8],
+                HIGH[(i + 3) % 8],
+            ]
+        })
+        .collect();
+    assert_eq!(
+        to_rgba8(&rgba16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_rgba16
+    );
+    assert_eq!(
+        to_rgb8(&rgba16).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        expected_rgba16
+            .iter()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<_>>()
+    );
+    let expected_rgba16_alpha: Vec<u8> = (0..8).map(|i| HIGH[(i + 3) % 8]).collect();
+    assert_eq!(
+        extract_alpha(&rgba16).as_raw().as_slice(),
+        expected_rgba16_alpha
+    );
+    match prepare_model_image(&rgba16) {
+        DynamicImage::ImageRgba8(rgba) => assert_eq!(
+            rgba.pixels().map(|p| p.0).collect::<Vec<_>>(),
+            expected_rgba16
+        ),
+        other => panic!("expected Rgba8, got {other:?}"),
+    }
+
+    // PNG round-trips preserve the high-byte conversion for 16-bit RGB/RGBA/LA.
+    let rgb_png = encode_png(&DynamicImage::ImageRgb16(
+        ImageBuffer::from_raw(2, 1, vec![0, 255, 257, 40_000, 65_280, 65_535])
+            .expect("RGB16 PNG input"),
+    ))
+    .expect("encode RGB16 PNG");
+    let decoded = load_image(&rgb_png).expect("decode RGB16 PNG");
+    assert_eq!(
+        to_rgb8(&decoded).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        vec![[0, 0, 1], [156, 255, 255]]
+    );
+    let rgba_png = encode_png(&DynamicImage::ImageRgba16(
+        ImageBuffer::from_raw(2, 1, vec![0, 255, 257, 65_280, 40_000, 65_280, 65_535, 255])
+            .expect("RGBA16 PNG input"),
+    ))
+    .expect("encode RGBA16 PNG");
+    let decoded = load_image(&rgba_png).expect("decode RGBA16 PNG");
+    assert_eq!(
+        to_rgba8(&decoded).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        vec![[0, 0, 1, 255], [156, 255, 255, 0]]
+    );
+    let la_png = encode_png(&DynamicImage::ImageLumaA16(
+        ImageBuffer::from_raw(2, 1, vec![0, 65_280, 40_000, 255]).expect("LA16 PNG input"),
+    ))
+    .expect("encode LA16 PNG");
+    let decoded = load_image(&la_png).expect("decode LA16 PNG");
+    assert_eq!(
+        to_rgba8(&decoded).pixels().map(|p| p.0).collect::<Vec<_>>(),
+        vec![[0, 0, 0, 255], [156, 156, 156, 0]]
+    );
+    assert_eq!(extract_alpha(&decoded).as_raw().as_slice(), &[255u8, 0][..]);
 }
 
 #[test]
