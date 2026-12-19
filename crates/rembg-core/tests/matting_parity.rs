@@ -122,6 +122,49 @@ fn estimate_alpha_cf_matches_pymatting_synthetic_128x128_golden() {
     assert!((alpha[12864] - 0.753_105_55).abs() < 1e-6);
 }
 
+fn parallel_threshold_case() -> (RgbImage, GrayImage) {
+    let mut image = RgbImage::new(80, 80);
+    let mut trimap = GrayImage::new(80, 80);
+    for y in 0..80u32 {
+        for x in 0..80u32 {
+            let r = ((30 + x * 10 + y * 3) % 256) as u8;
+            let g = ((200 + y * 5).wrapping_sub(x * 7) % 256) as u8;
+            let b = ((60 + x * 5 + y * 9) % 256) as u8;
+            image.put_pixel(x, y, Rgb([r, g, b]));
+            let value = if x < 10 && (2..78).contains(&y) {
+                255
+            } else if x >= 70 || y < 1 || y >= 79 {
+                0
+            } else {
+                128
+            };
+            trimap.put_pixel(x, y, Luma([value]));
+        }
+    }
+    (image, trimap)
+}
+
+#[test]
+fn estimate_alpha_cf_parallel_path_matches_pymatting_golden() {
+    // 4,700 unknown pixels (> the 4,096 Rayon threshold) exercise the
+    // parallel CSR matvec/CG path.
+    let (image, trimap) = parallel_threshold_case();
+    let alpha = estimate_alpha_cf(&image, &trimap).expect("alpha solve");
+    assert_eq!(alpha.len(), 80 * 80);
+
+    // Generated offline with pymatting 1.1.16 (shift 0 fails NPD, shift 1e-4
+    // succeeds): estimate_alpha_cf(image / 255.0, trimap / 255.0).
+    assert_eq!(
+        alpha_u8_sha256(&alpha),
+        "ff948dc3b1edfccc19441fbdd63e363f5711b04e7539b0f7f2c3358d4f0cbb55"
+    );
+    assert_eq!((alpha[100] * 255.0) as u8, 29);
+    assert_eq!((alpha[120] * 255.0) as u8, 2);
+    assert_eq!((alpha[3240] * 255.0) as u8, 92);
+    assert_eq!((alpha[4860] * 255.0) as u8, 13);
+    assert_eq!((alpha[810] * 255.0) as u8, 252);
+}
+
 #[test]
 fn estimate_alpha_cf_matches_pymatting_tiny_fixture_golden() {
     let (image, trimap) = tiny_fixture_case();

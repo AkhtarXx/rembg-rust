@@ -5,6 +5,7 @@ use std::sync::{Arc, Barrier};
 
 use rembg_core::onnx::{
     MAX_SESSION_REPLICAS, OrtLoadOptions, OrtModel, default_replica_count, replica_intra_threads,
+    resolve_replica_policy,
 };
 
 fn fixture(relative: &str) -> PathBuf {
@@ -152,6 +153,36 @@ fn standard_load_uses_auto_replica_policy_and_stays_lazy() {
         OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model");
     assert!(model.max_replicas() >= 1);
     assert_eq!(model.loaded_replicas(), 1);
+}
+
+#[test]
+fn auto_pool_requires_explicit_threads_and_caps_total_threads() {
+    let small = 16 * 1024 * 1024;
+    assert_eq!(resolve_replica_policy(small, 8, None, None), 1);
+    assert_eq!(resolve_replica_policy(small, 8, Some(2), None), 4);
+    assert_eq!(resolve_replica_policy(small, 8, Some(4), None), 2);
+    assert_eq!(resolve_replica_policy(small, 8, Some(8), None), 1);
+    assert_eq!(resolve_replica_policy(small, 8, None, Some(4)), 4);
+    assert_eq!(
+        resolve_replica_policy(small, 8, None, Some(99)),
+        MAX_SESSION_REPLICAS
+    );
+}
+
+#[test]
+fn default_threads_load_uses_single_session_fast_path() {
+    let options = OrtLoadOptions {
+        threads: None,
+        providers: vec!["CPUExecutionProvider".to_owned()],
+    };
+    let model =
+        OrtModel::load(&fixture("onnx/tiny_u2net.onnx"), &options).expect("load tiny model");
+    assert_eq!(model.max_replicas(), 1);
+    assert_eq!(model.loaded_replicas(), 1);
+    let (shape, data) = deterministic_input();
+    let (out_shape, out) = model.run(shape, data).expect("single-session run");
+    assert_eq!(out_shape, vec![1, 1, 320, 320]);
+    assert!(!out.is_empty());
 }
 
 #[test]
