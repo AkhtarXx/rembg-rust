@@ -2393,7 +2393,6 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 

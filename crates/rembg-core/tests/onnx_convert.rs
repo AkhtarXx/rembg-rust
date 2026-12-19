@@ -648,6 +648,24 @@ fn assert_graph_type_consistent(graph: &GraphProto) {
                 types.insert(node.output[0].clone(), input_type);
                 types.insert(node.output[1].clone(), DataType::Int64 as i32);
             }
+            "NonMaxSuppression" => {
+                types.insert(node.output[0].clone(), DataType::Int64 as i32);
+            }
+            "If" => {
+                let branch_type = node
+                    .attribute
+                    .iter()
+                    .find(|attr| attr.name == "then_branch" || attr.name == "else_branch")
+                    .and_then(|attr| attr.g.as_ref())
+                    .and_then(|graph| graph.output.first())
+                    .and_then(elem_type)
+                    .expect("If branch output type");
+                for output in &node.output {
+                    if !output.is_empty() {
+                        types.insert(output.clone(), branch_type);
+                    }
+                }
+            }
             "Resize" | "Relu" | "Abs" | "Identity" | "Conv" | "Add" | "Sub" => {
                 let input_type = *types.get(&node.input[0]).expect("node input type");
                 for output in &node.output {
@@ -1050,6 +1068,622 @@ fn blocked_op_stays_float32_and_casts_around_it() {
         .expect("idx value_info");
     assert_eq!(elem_type(idx_info), Some(DataType::Int64 as i32));
     assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+#[test]
+fn blocked_roi_align_stays_float32_with_casts_around_it() {
+    let graph = GraphProto {
+        name: "blocked_roi_align".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Relu".to_owned(),
+                name: "relu0".to_owned(),
+                input: vec!["x".to_owned()],
+                output: vec!["h".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "RoiAlign".to_owned(),
+                name: "roi0".to_owned(),
+                input: vec![
+                    "h".to_owned(),
+                    "rois".to_owned(),
+                    "batch_indices".to_owned(),
+                ],
+                output: vec!["y".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Abs".to_owned(),
+                name: "abs0".to_owned(),
+                input: vec!["y".to_owned()],
+                output: vec!["a".to_owned()],
+                ..Default::default()
+            },
+        ],
+        input: vec![
+            make_tensor_value_info("x", FLOAT, &[1, 3, 8, 8]),
+            make_tensor_value_info("rois", FLOAT, &[2, 4]),
+            make_tensor_value_info("batch_indices", DataType::Int64 as i32, &[2]),
+        ],
+        output: vec![make_tensor_value_info("a", FLOAT, &[2, 3, 2, 2])],
+        value_info: vec![
+            make_tensor_value_info("h", FLOAT, &[1, 3, 8, 8]),
+            make_tensor_value_info("y", FLOAT, &[2, 3, 2, 2]),
+        ],
+        ..Default::default()
+    };
+
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+
+    let roi = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "RoiAlign")
+        .expect("RoiAlign node");
+    assert_eq!(roi.name, "roi0");
+    assert_eq!(roi.output, vec!["y"]);
+    assert_eq!(roi.input[1], "rois");
+    assert_eq!(roi.input[2], "batch_indices");
+
+    let data_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![roi.input[0].clone()])
+        .expect("cast feeding RoiAlign data input");
+    assert_eq!(data_cast.op_type, "Cast");
+    assert_eq!(data_cast.input, vec!["h"]);
+    assert_eq!(cast_to(data_cast), Some(i64::from(FLOAT)));
+
+    let abs = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Abs")
+        .expect("abs node");
+    let post_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![abs.input[0].clone()])
+        .expect("cast consuming RoiAlign output");
+    assert_eq!(post_cast.op_type, "Cast");
+    assert_eq!(post_cast.input, vec!["y"]);
+    assert_eq!(cast_to(post_cast), Some(i64::from(FLOAT16)));
+    assert_eq!(abs.output, vec!["a__fp16"]);
+
+    let output_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec!["a"])
+        .expect("graph output cast");
+    assert_eq!(output_cast.op_type, "Cast");
+    assert_eq!(output_cast.input, vec!["a__fp16"]);
+    assert_eq!(cast_to(output_cast), Some(i64::from(FLOAT)));
+
+    let h_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "h")
+        .expect("h value_info");
+    assert_eq!(elem_type(h_info), Some(FLOAT16));
+    let y_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "y")
+        .expect("y value_info");
+    assert_eq!(elem_type(y_info), Some(FLOAT));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.input[1]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.input[2]), Some(DataType::Int64 as i32));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+}
+
+#[test]
+fn blocked_non_max_suppression_stays_float32_and_outputs_int64() {
+    let iou_threshold = [0.5_f32];
+    let score_threshold = [0.25_f32];
+    let graph = GraphProto {
+        name: "blocked_nms".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Relu".to_owned(),
+                name: "boxes0".to_owned(),
+                input: vec!["x".to_owned()],
+                output: vec!["boxes_h".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Abs".to_owned(),
+                name: "scores0".to_owned(),
+                input: vec!["x".to_owned()],
+                output: vec!["scores_h".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "NonMaxSuppression".to_owned(),
+                name: "nms0".to_owned(),
+                input: vec![
+                    "boxes_h".to_owned(),
+                    "scores_h".to_owned(),
+                    "max_output_per_class".to_owned(),
+                    "iou_threshold".to_owned(),
+                    "score_threshold".to_owned(),
+                ],
+                output: vec!["selected_indices".to_owned()],
+                ..Default::default()
+            },
+        ],
+        initializer: vec![
+            TensorProto {
+                name: "max_output_per_class".to_owned(),
+                dims: vec![1],
+                data_type: DataType::Int64 as i32,
+                raw_data: 3_i64.to_le_bytes().to_vec(),
+                ..Default::default()
+            },
+            TensorProto {
+                name: "iou_threshold".to_owned(),
+                dims: vec![1],
+                data_type: FLOAT,
+                raw_data: f32_bytes(&iou_threshold),
+                ..Default::default()
+            },
+            TensorProto {
+                name: "score_threshold".to_owned(),
+                dims: vec![1],
+                data_type: FLOAT,
+                raw_data: f32_bytes(&score_threshold),
+                ..Default::default()
+            },
+        ],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 4, 4])],
+        output: vec![make_tensor_value_info(
+            "selected_indices",
+            DataType::Int64 as i32,
+            &[3, 3],
+        )],
+        value_info: vec![
+            make_tensor_value_info("boxes_h", FLOAT, &[1, 4, 4]),
+            make_tensor_value_info("scores_h", FLOAT, &[1, 4, 4]),
+        ],
+        ..Default::default()
+    };
+
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+
+    let nms = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "NonMaxSuppression")
+        .expect("NonMaxSuppression node");
+    assert_eq!(nms.name, "nms0");
+    assert_eq!(nms.output, vec!["selected_indices"]);
+    assert_eq!(nms.input[2], "max_output_per_class");
+    assert_eq!(nms.input[3], "iou_threshold");
+    assert_eq!(nms.input[4], "score_threshold");
+
+    let boxes_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![nms.input[0].clone()])
+        .expect("cast feeding NMS boxes");
+    assert_eq!(boxes_cast.op_type, "Cast");
+    assert_eq!(boxes_cast.input, vec!["boxes_h"]);
+    assert_eq!(cast_to(boxes_cast), Some(i64::from(FLOAT)));
+
+    let scores_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec![nms.input[1].clone()])
+        .expect("cast feeding NMS scores");
+    assert_eq!(scores_cast.op_type, "Cast");
+    assert_eq!(scores_cast.input, vec!["scores_h"]);
+    assert_eq!(cast_to(scores_cast), Some(i64::from(FLOAT)));
+
+    let max_output = graph
+        .initializer
+        .iter()
+        .find(|tensor| tensor.name == "max_output_per_class")
+        .expect("max_output_per_class initializer");
+    assert_eq!(max_output.data_type, DataType::Int64 as i32);
+    assert_eq!(max_output.raw_data, 3_i64.to_le_bytes().to_vec());
+
+    for (name, expected) in [
+        ("iou_threshold", iou_threshold.as_slice()),
+        ("score_threshold", score_threshold.as_slice()),
+    ] {
+        let tensor = graph
+            .initializer
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .unwrap_or_else(|| panic!("missing initializer {name}"));
+        assert_eq!(tensor.data_type, FLOAT, "{name} must stay float32");
+        assert_eq!(tensor.raw_data, f32_bytes(expected), "{name} raw data");
+    }
+
+    let boxes_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "boxes_h")
+        .expect("boxes_h value_info");
+    assert_eq!(elem_type(boxes_info), Some(FLOAT16));
+    let scores_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "scores_h")
+        .expect("scores_h value_info");
+    assert_eq!(elem_type(scores_info), Some(FLOAT16));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(DataType::Int64 as i32));
+}
+
+#[test]
+fn group_norm_and_skip_group_norm_keep_float_parameters_float32() {
+    let scale = [1.0_f32, 2.0, 3.0, 4.0];
+    let bias = [0.5_f32, -0.5, 0.25, -0.25];
+    let initializer = |name: &str, values: &[f32]| TensorProto {
+        name: name.to_owned(),
+        dims: vec![values.len() as i64],
+        data_type: FLOAT,
+        raw_data: f32_bytes(values),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        name: "group_norm".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "GroupNorm".to_owned(),
+                name: "gn0".to_owned(),
+                input: vec!["x".to_owned(), "gn_scale".to_owned(), "gn_bias".to_owned()],
+                output: vec!["gn_y".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "SkipGroupNorm".to_owned(),
+                name: "sgn0".to_owned(),
+                input: vec![
+                    "x".to_owned(),
+                    "sgn_scale".to_owned(),
+                    "sgn_bias".to_owned(),
+                ],
+                output: vec!["sgn_y".to_owned()],
+                ..Default::default()
+            },
+        ],
+        initializer: vec![
+            initializer("gn_scale", &scale),
+            initializer("gn_bias", &bias),
+            initializer("sgn_scale", &scale),
+            initializer("sgn_bias", &bias),
+        ],
+        input: vec![make_tensor_value_info("x", FLOAT, &[1, 4, 8, 8])],
+        output: vec![
+            make_tensor_value_info("gn_y", FLOAT, &[1, 4, 8, 8]),
+            make_tensor_value_info("sgn_y", FLOAT, &[1, 4, 8, 8]),
+        ],
+        value_info: vec![
+            make_tensor_value_info("gn_y", FLOAT, &[1, 4, 8, 8]),
+            make_tensor_value_info("sgn_y", FLOAT, &[1, 4, 8, 8]),
+        ],
+        ..Default::default()
+    };
+
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+
+    for (op_type, node_name, param_prefix, output_name) in [
+        ("GroupNorm", "gn0", "gn", "gn_y"),
+        ("SkipGroupNorm", "sgn0", "sgn", "sgn_y"),
+    ] {
+        let node = graph
+            .node
+            .iter()
+            .find(|node| node.op_type == op_type)
+            .unwrap_or_else(|| panic!("missing {op_type} node"));
+        assert_eq!(node.name, node_name);
+        assert_eq!(node.input[0], "x__fp16", "{op_type} X input");
+        assert_eq!(
+            node.input[1],
+            format!("{param_prefix}_scale"),
+            "{op_type} scale input"
+        );
+        assert_eq!(
+            node.input[2],
+            format!("{param_prefix}_bias"),
+            "{op_type} bias input"
+        );
+        assert_eq!(node.output, vec![format!("{output_name}__fp16")]);
+
+        for (suffix, values) in [("scale", scale.as_slice()), ("bias", bias.as_slice())] {
+            let name = format!("{param_prefix}_{suffix}");
+            let tensor = graph
+                .initializer
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .unwrap_or_else(|| panic!("missing initializer {name}"));
+            assert_eq!(tensor.data_type, FLOAT, "{name} must stay float32");
+            assert_eq!(tensor.raw_data, f32_bytes(values), "{name} raw data");
+        }
+
+        let output_cast = graph
+            .node
+            .iter()
+            .find(|node| node.output == vec![output_name.to_owned()])
+            .unwrap_or_else(|| panic!("missing output cast for {output_name}"));
+        assert_eq!(output_cast.op_type, "Cast");
+        assert_eq!(output_cast.input, vec![format!("{output_name}__fp16")]);
+        assert_eq!(cast_to(output_cast), Some(i64::from(FLOAT)));
+    }
+
+    let x_cast = graph
+        .node
+        .iter()
+        .find(|node| node.name == "x__to_fp16")
+        .expect("input cast");
+    assert_eq!(x_cast.output, vec!["x__fp16"]);
+    assert_eq!(cast_to(x_cast), Some(i64::from(FLOAT16)));
+    assert_eq!(elem_type(&graph.input[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
+    assert_eq!(elem_type(&graph.output[1]), Some(FLOAT));
+}
+
+#[test]
+fn nested_if_subgraphs_convert_captured_outer_tensors_and_branch_outputs() {
+    let const_values = [0.5_f32, -1.25];
+    let then_branch = GraphProto {
+        name: "then_branch".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Constant".to_owned(),
+                name: "const0".to_owned(),
+                output: vec!["c".to_owned()],
+                attribute: vec![AttributeProto {
+                    name: "value".to_owned(),
+                    r#type: AttributeType::Tensor as i32,
+                    t: Some(TensorProto {
+                        name: "c_val".to_owned(),
+                        dims: vec![2],
+                        data_type: FLOAT,
+                        raw_data: f32_bytes(&const_values),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Add".to_owned(),
+                name: "add0".to_owned(),
+                input: vec!["h".to_owned(), "c".to_owned()],
+                output: vec!["then_out".to_owned()],
+                ..Default::default()
+            },
+        ],
+        output: vec![make_tensor_value_info("then_out", FLOAT, &[2])],
+        value_info: vec![make_tensor_value_info("then_out", FLOAT, &[2])],
+        ..Default::default()
+    };
+    let else_branch = GraphProto {
+        name: "else_branch".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "TopK".to_owned(),
+                name: "topk0".to_owned(),
+                input: vec!["h".to_owned(), "k".to_owned()],
+                output: vec!["values".to_owned(), "indices".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Abs".to_owned(),
+                name: "abs0".to_owned(),
+                input: vec!["values".to_owned()],
+                output: vec!["else_out".to_owned()],
+                ..Default::default()
+            },
+        ],
+        initializer: vec![TensorProto {
+            name: "k".to_owned(),
+            dims: vec![1],
+            data_type: DataType::Int64 as i32,
+            raw_data: 2_i64.to_le_bytes().to_vec(),
+            ..Default::default()
+        }],
+        output: vec![make_tensor_value_info("else_out", FLOAT, &[2])],
+        value_info: vec![
+            make_tensor_value_info("values", FLOAT, &[2]),
+            make_tensor_value_info("indices", DataType::Int64 as i32, &[2]),
+            make_tensor_value_info("else_out", FLOAT, &[2]),
+        ],
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        name: "nested_if".to_owned(),
+        node: vec![
+            NodeProto {
+                op_type: "Relu".to_owned(),
+                name: "relu0".to_owned(),
+                input: vec!["x".to_owned()],
+                output: vec!["h".to_owned()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "If".to_owned(),
+                name: "if0".to_owned(),
+                input: vec!["cond".to_owned()],
+                output: vec!["out".to_owned()],
+                attribute: vec![
+                    AttributeProto {
+                        name: "then_branch".to_owned(),
+                        r#type: AttributeType::Graph as i32,
+                        g: Some(then_branch),
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "else_branch".to_owned(),
+                        r#type: AttributeType::Graph as i32,
+                        g: Some(else_branch),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ],
+        input: vec![
+            make_tensor_value_info("cond", DataType::Bool as i32, &[]),
+            make_tensor_value_info("x", FLOAT, &[2]),
+        ],
+        output: vec![make_tensor_value_info("out", FLOAT, &[2])],
+        value_info: vec![
+            make_tensor_value_info("h", FLOAT, &[2]),
+            make_tensor_value_info("out", FLOAT, &[2]),
+        ],
+        ..Default::default()
+    };
+
+    let output =
+        convert_float_to_float16(&make_model(graph).encode_to_vec()).expect("conversion succeeds");
+    let converted = ModelProto::decode(output.as_slice()).expect("valid model protobuf");
+    let graph = converted.graph.expect("graph");
+
+    assert_graph_type_consistent(&graph);
+
+    let relu = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "Relu")
+        .expect("Relu node");
+    assert_eq!(relu.input, vec!["x__fp16"]);
+    assert_eq!(relu.output, vec!["h"]);
+
+    let if_node = graph
+        .node
+        .iter()
+        .find(|node| node.op_type == "If")
+        .expect("If node");
+    assert_eq!(if_node.input, vec!["cond"]);
+    assert_eq!(if_node.output, vec!["out__fp16"]);
+
+    let output_cast = graph
+        .node
+        .iter()
+        .find(|node| node.output == vec!["out"])
+        .expect("graph output cast");
+    assert_eq!(output_cast.op_type, "Cast");
+    assert_eq!(output_cast.input, vec!["out__fp16"]);
+    assert_eq!(cast_to(output_cast), Some(i64::from(FLOAT)));
+
+    let h_info = graph
+        .value_info
+        .iter()
+        .find(|info| info.name == "h")
+        .expect("h value_info");
+    assert_eq!(elem_type(h_info), Some(FLOAT16));
+
+    let converted_then = if_node
+        .attribute
+        .iter()
+        .find(|attr| attr.name == "then_branch")
+        .and_then(|attr| attr.g.as_ref())
+        .expect("then_branch graph");
+    assert_eq!(elem_type(&converted_then.output[0]), Some(FLOAT16));
+    let then_value = converted_then
+        .value_info
+        .iter()
+        .find(|info| info.name == "then_out")
+        .expect("then_out value_info");
+    assert_eq!(elem_type(then_value), Some(FLOAT16));
+    let constant = converted_then
+        .node
+        .iter()
+        .find(|node| node.op_type == "Constant")
+        .expect("then Constant");
+    let tensor = constant.attribute[0].t.as_ref().expect("constant tensor");
+    assert_eq!(tensor.data_type, FLOAT16);
+    assert_eq!(tensor.raw_data.len(), 4);
+    let add = converted_then
+        .node
+        .iter()
+        .find(|node| node.op_type == "Add")
+        .expect("then Add");
+    assert_eq!(add.input, vec!["h", "c"]);
+    assert_eq!(add.output, vec!["then_out"]);
+    assert!(
+        converted_then
+            .node
+            .iter()
+            .all(|node| node.op_type != "Cast"),
+        "captured fp16 outer tensor and fp16 constant need no casts in then branch"
+    );
+
+    let converted_else = if_node
+        .attribute
+        .iter()
+        .find(|attr| attr.name == "else_branch")
+        .and_then(|attr| attr.g.as_ref())
+        .expect("else_branch graph");
+    assert_eq!(elem_type(&converted_else.output[0]), Some(FLOAT16));
+    let else_value = converted_else
+        .value_info
+        .iter()
+        .find(|info| info.name == "else_out")
+        .expect("else_out value_info");
+    assert_eq!(elem_type(else_value), Some(FLOAT16));
+
+    let topk = converted_else
+        .node
+        .iter()
+        .find(|node| node.op_type == "TopK")
+        .expect("else TopK");
+    assert_eq!(topk.input[1], "k");
+    assert_eq!(topk.output, vec!["values", "indices"]);
+    let outer_cast = converted_else
+        .node
+        .iter()
+        .find(|node| node.output == vec![topk.input[0].clone()])
+        .expect("cast feeding TopK from captured outer tensor");
+    assert_eq!(outer_cast.op_type, "Cast");
+    assert_eq!(outer_cast.input, vec!["h"]);
+    assert_eq!(cast_to(outer_cast), Some(i64::from(FLOAT)));
+
+    let abs = converted_else
+        .node
+        .iter()
+        .find(|node| node.op_type == "Abs")
+        .expect("else Abs");
+    let values_cast = converted_else
+        .node
+        .iter()
+        .find(|node| node.output == vec![abs.input[0].clone()])
+        .expect("cast consuming TopK output");
+    assert_eq!(values_cast.op_type, "Cast");
+    assert_eq!(values_cast.input, vec!["values"]);
+    assert_eq!(cast_to(values_cast), Some(i64::from(FLOAT16)));
+    assert_eq!(abs.output, vec!["else_out"]);
+
+    for info in &converted_else.value_info {
+        match info.name.as_str() {
+            "values" => assert_eq!(elem_type(info), Some(FLOAT)),
+            "indices" => assert_eq!(elem_type(info), Some(DataType::Int64 as i32)),
+            "else_out" => assert_eq!(elem_type(info), Some(FLOAT16)),
+            other => panic!("unexpected else value_info {other}"),
+        }
+    }
+    assert_eq!(elem_type(&graph.input[0]), Some(DataType::Bool as i32));
+    assert_eq!(elem_type(&graph.input[1]), Some(FLOAT));
     assert_eq!(elem_type(&graph.output[0]), Some(FLOAT));
 }
 

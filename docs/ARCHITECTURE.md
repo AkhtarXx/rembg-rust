@@ -52,8 +52,9 @@ running server over HTTP.
 ## Processing pipeline
 
 1. **Decode.** `image_ops::load_image` decodes supported formats and applies EXIF
-   orientation. 16-bit grayscale input is handed to the model as its high byte,
-   matching the original Python behavior.
+   orientation. 16-bit inputs are handed to the model as their high byte,
+   matching the original Python behavior; normalization uses Python's f64
+   literals.
 2. **Select session.** `new_session(model, &SessionOptions)` resolves the model
    registry entry, downloads missing files with checksum verification, and
    constructs the session. `SessionOptions` carries model path, execution
@@ -116,9 +117,12 @@ Server request flow:
 
 - `rembg-core` features: `cuda` (`ort/cuda`), `rocm` (`ort/rocm`), `directml`
   (`ort/directml`), and `openvino` (`ort/openvino`). Default builds use CPU
-  execution.
-- `rembg-cli` exposes a `cuda` feature that forwards to `rembg-core/cuda`, used
-  by `Dockerfile_nvidia_cuda_cudnn_gpu`.
+  execution. The default `ort-sys` prebuilt ONNX Runtime archive has no ROCm
+  variant, so `rocm` requires a custom ROCm-enabled ONNX Runtime supplied via
+  `ORT_LIB_PATH` / `ORT_LIB_LOCATION` (or built from source).
+- `rembg-cli` exposes `cuda`, `rocm`, `directml`, and `openvino` features that
+  forward to the matching `rembg-core` feature; `Dockerfile_nvidia_cuda_cudnn_gpu`
+  uses `cuda`, and CI compile-checks `directml` on Windows.
 - The `ort` crate downloads prebuilt ONNX Runtime binaries at build time by
   default. Its `copy-dylibs` feature places shared libraries next to build
   outputs; the Dockerfiles copy any `*onnxruntime*.so*` files into
@@ -129,9 +133,17 @@ Server request flow:
 ## Testing and CI
 
 - `cargo test --workspace --all-targets --locked` runs unit and integration
-  tests, including tiny real ONNX model tests.
-- `.github/workflows/ci.yml` runs formatting, Clippy, the Ubuntu/Windows test
-  matrix, a release build, and a CPU Docker build with a `rembg --version`
-  smoke test.
+  tests, including tiny real ONNX model tests, Pillow-generated resize golden
+  cases, pymatting matting goldens, and structural ONNX FP16 converter tests.
+- `.github/workflows/ci.yml` runs formatting, Clippy, an MSRV check on Rust
+  1.92.0, the test matrix on Ubuntu, Windows, and macOS 15 (arm64), a Windows
+  DirectML feature compile check, a RustSec security audit, a real-model
+  `u2netp` parity job, a release build, and a CPU Docker build with a
+  `rembg --version` smoke test plus an HTTP API smoke test against the
+  checked-in tiny ONNX model.
+- `.github/workflows/release.yml` builds release archives for Linux, Windows,
+  and macOS arm64 from version tags (`v*` or `workflow_dispatch`), publishes
+  SHA-256 checksums, and generates an SPDX JSON SBOM. Artifact signing and
+  provenance attestation are optional follow-ups.
 - Large-scale load testing is documented in
   [LOAD_TESTING.md](LOAD_TESTING.md).

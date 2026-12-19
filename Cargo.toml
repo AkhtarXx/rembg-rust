@@ -13,7 +13,7 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT"
 authors = ["Daniel Gatis", "Rust port contributors"]
-repository = "https://github.com/AkhtarXx/rembg"
+repository = "https://github.com/AkhtarXx/rembg-rust"
 homepage = "https://github.com/danielgatis/rembg"
 
 [workspace.dependencies]
