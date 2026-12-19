@@ -11,12 +11,13 @@ use uuid::Uuid;
 
 use crate::error::{RembgError, Result};
 use crate::image_ops::{
-    encode_png, load_image_no_orientation, resize_mask_lanczos, to_luma8_pillow,
+    encode_png, load_image_no_orientation, resize_mask_lanczos, to_luma8_pillow, to_rgb8, to_rgba8,
 };
 use crate::session::{PredictOptions, Session, SessionOptions};
 
 pub const API_URL: &str = "https://api.withoutbg.com/v1.0/alpha-channel";
 pub const DEFAULT_TIMEOUT: f64 = 60.0;
+pub const MAX_TIMEOUT_SECONDS: f64 = 300.0;
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 pub const USER_AGENT: &str = concat!("rembg/", env!("CARGO_PKG_VERSION"));
 
@@ -198,6 +199,11 @@ fn resolve_timeout(options: &SessionOptions) -> Result<Duration> {
             "withoutbg timeout must be a finite positive number of seconds".into(),
         ));
     }
+    if seconds > MAX_TIMEOUT_SECONDS {
+        return Err(RembgError::InvalidInput(format!(
+            "withoutbg timeout must be at most {MAX_TIMEOUT_SECONDS} seconds"
+        )));
+    }
     Duration::try_from_secs_f64(seconds).map_err(|_| {
         RembgError::InvalidInput(
             "withoutbg timeout must be a finite positive number of seconds".into(),
@@ -219,8 +225,8 @@ fn has_alpha(image: &DynamicImage) -> bool {
 fn normalize_for_upload(image: &DynamicImage) -> DynamicImage {
     match image {
         DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => image.clone(),
-        _ if has_alpha(image) => DynamicImage::ImageRgba8(image.to_rgba8()),
-        _ => DynamicImage::ImageRgb8(image.to_rgb8()),
+        _ if has_alpha(image) => DynamicImage::ImageRgba8(to_rgba8(image)),
+        _ => DynamicImage::ImageRgb8(to_rgb8(image)),
     }
 }
 

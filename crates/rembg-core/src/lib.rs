@@ -20,6 +20,7 @@ pub mod remove;
 pub mod resize;
 pub mod sam;
 pub mod session;
+pub(crate) mod url_guard;
 pub mod vitmatte;
 
 pub use error::{RembgError, Result};

@@ -1,6 +1,7 @@
 //! Closed-form alpha matting and multilevel foreground estimation.
 
 use image::{GrayImage, RgbImage};
+use rayon::prelude::*;
 
 use crate::error::{RembgError, Result};
 
@@ -23,7 +24,22 @@ const ICHOL_DISCARD_THRESHOLD: f64 = 1e-4;
 /// Relative discard threshold of the incomplete Cholesky factorization.
 const ICHOL_RELATIVE_DISCARD_THRESHOLD: f64 = 0.0;
 /// Maximum number of non-zero entries allowed in the incomplete Cholesky factor.
-const ICHOL_MAX_NNZ: usize = 250_000_000;
+///
+/// Values are `f64` and indices are `u32`, so 32M entries bound factor storage
+/// at about 384 MiB instead of the multi-gigabyte limit of the previous port.
+const ICHOL_MAX_NNZ: usize = 32_000_000;
+/// Maximum estimated working-set bytes for the sparse unknown-pixel system
+/// (stencils, CSR matrix, solver vectors and ICHOL scratch buffers, excluding
+/// the separately bounded ICHOL factor).
+const MAX_SPARSE_BYTES: usize = 512 * 1024 * 1024;
+/// Conservative per-unknown-pixel byte estimate used by the sparse budget:
+/// 25-entry `f64` stencil (200), worst-case 25-entry CSR row (300 + 4), RHS
+/// and bookkeeping (28), ICHOL scratch arrays (64) and CG vectors (40).
+const ESTIMATED_BYTES_PER_UNKNOWN: usize = 636;
+/// Maximum unknown-pixel count for the matrix-free Jacobi fallback after every
+/// ICHOL shift fails. Larger systems return a matting error so callers can use
+/// the decontaminated cutout fallback instead of an unbounded Jacobi solve.
+const MAX_JACOBI_FALLBACK_UNKNOWNS: usize = 4_096;
 /// Diagonal shifts tried in order when the incomplete Cholesky factorization
 /// is not positive definite (pymatting defaults).
 const ICHOL_SHIFTS: [f64; 12] = [
@@ -203,8 +219,8 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// Sparse matrix in compressed sparse row format.
 struct CsrMatrix {
     n: usize,
-    indptr: Vec<usize>,
-    indices: Vec<usize>,
+    indptr: Vec<u32>,
+    indices: Vec<u32>,
     values: Vec<f64>,
 }
 
@@ -212,12 +228,27 @@ impl CsrMatrix {
     /// Sparse matrix-vector product `out = self * x`, accumulating each row
     /// in stored column order.
     fn matvec(&self, x: &[f64], out: &mut [f64]) {
-        for (row, out_row) in out.iter_mut().enumerate().take(self.n) {
+        let compute_row = |row: usize, out_row: &mut f64| {
+            let start = self.indptr[row] as usize;
+            let end = self.indptr[row + 1] as usize;
             let mut sum = 0.0_f64;
-            for k in self.indptr[row]..self.indptr[row + 1] {
-                sum += self.values[k] * x[self.indices[k]];
+            for (&index, &value) in self.indices[start..end]
+                .iter()
+                .zip(&self.values[start..end])
+            {
+                sum += value * x[index as usize];
             }
             *out_row = sum;
+        };
+        if self.n >= 4096 {
+            out[..self.n]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(row, out_row)| compute_row(row, out_row));
+        } else {
+            for (row, out_row) in out.iter_mut().enumerate().take(self.n) {
+                compute_row(row, out_row);
+            }
         }
     }
 }
@@ -228,6 +259,7 @@ struct SparseSystem {
     b: Vec<f64>,
 }
 
+#[derive(Debug)]
 enum IcholFailure {
     NotPositiveDefinite,
     TooManyNonzeros,
@@ -237,8 +269,8 @@ enum IcholFailure {
 struct IcholFactor {
     n: usize,
     values: Vec<f64>,
-    indices: Vec<usize>,
-    indptr: Vec<usize>,
+    indices: Vec<u32>,
+    indptr: Vec<u32>,
 }
 
 impl IcholFactor {
@@ -247,24 +279,28 @@ impl IcholFactor {
         out.copy_from_slice(rhs);
         let n = self.n;
         for j in 0..n {
-            let start = self.indptr[j];
-            let end = self.indptr[j + 1];
+            let start = self.indptr[j] as usize;
+            let end = self.indptr[j + 1] as usize;
             let l_jj = self.values[start];
             let temp = out[j] / l_jj;
             out[j] = temp;
-            for k in start + 1..end {
-                let i = self.indices[k];
-                let l_ij = self.values[k];
+            for (&index, &l_ij) in self.indices[start + 1..end]
+                .iter()
+                .zip(&self.values[start + 1..end])
+            {
+                let i = index as usize;
                 out[i] -= l_ij * temp;
             }
         }
         for i in (0..n).rev() {
-            let start = self.indptr[i];
-            let end = self.indptr[i + 1];
+            let start = self.indptr[i] as usize;
+            let end = self.indptr[i + 1] as usize;
             let mut sum = out[i];
-            for k in start + 1..end {
-                let j = self.indices[k];
-                let l_ji = self.values[k];
+            for (&index, &l_ji) in self.indices[start + 1..end]
+                .iter()
+                .zip(&self.values[start + 1..end])
+            {
+                let j = index as usize;
                 sum -= l_ji * out[j];
             }
             let l_ii = self.values[start];
@@ -273,131 +309,252 @@ impl IcholFactor {
     }
 }
 
-/// One attempt at pymatting's thresholded incomplete Cholesky factorization
-/// with the given diagonal shift. `matrix` is the CSR representation of
-/// `L_U`; its rows are also the CSC columns of `L_U^T`, matching pymatting's
-/// `ichol` input conversion.
-fn ichol_attempt(matrix: &CsrMatrix, shift: f64) -> std::result::Result<IcholFactor, IcholFailure> {
-    let n = matrix.n;
-    let mut s = vec![0usize; n];
-    let mut t = vec![0usize; n];
-    let mut l = vec![-1isize; n];
-    let mut a = vec![0.0_f64; n];
-    let mut r = vec![0.0_f64; n];
-    let mut b = vec![false; n];
-    let mut c: Vec<usize> = Vec::with_capacity(n);
-    let mut d = vec![shift; n];
-    let mut lv: Vec<f64> = Vec::with_capacity(matrix.values.len().saturating_add(n));
-    let mut lr: Vec<usize> = Vec::with_capacity(matrix.indices.len().saturating_add(n));
-    let mut lp = vec![0usize; n + 1];
+/// Reusable scratch buffers for the incomplete Cholesky shift attempts.
+///
+/// Keeping the large `lv`/`lr` buffers across shifts avoids allocating and
+/// discarding tens of megabytes for every failed shift. The arithmetic and
+/// visit order are identical to pymatting's thresholded ICHOL.
+struct IcholWorkspace {
+    n: usize,
+    s: Vec<u32>,
+    t: Vec<u32>,
+    l: Vec<i32>,
+    a: Vec<f64>,
+    r: Vec<f64>,
+    b: Vec<u64>,
+    c: Vec<u32>,
+    d: Vec<f64>,
+    lv: Vec<f64>,
+    lr: Vec<u32>,
+    lp: Vec<u32>,
+}
 
-    for j in 0..n {
-        for idx in matrix.indptr[j]..matrix.indptr[j + 1] {
-            let i = matrix.indices[idx];
-            let value = matrix.values[idx];
-            if i == j {
-                d[j] += value;
-                t[j] = idx + 1;
-            }
-            if i >= j {
-                r[j] += value.abs();
-            }
+impl IcholWorkspace {
+    fn new(n: usize, initial_capacity: usize) -> Self {
+        Self {
+            n,
+            s: vec![0; n],
+            t: vec![0; n],
+            l: vec![-1; n],
+            a: vec![0.0; n],
+            r: vec![0.0; n],
+            b: vec![0; n.div_ceil(64)],
+            c: Vec::new(),
+            d: vec![0.0; n],
+            lv: Vec::with_capacity(initial_capacity),
+            lr: Vec::with_capacity(initial_capacity),
+            lp: vec![0; n + 1],
         }
     }
 
-    for j in 0..n {
-        for idx in t[j]..matrix.indptr[j + 1] {
-            let i = matrix.indices[idx];
-            let l_ij = matrix.values[idx];
-            if l_ij != 0.0 && i > j {
-                a[i] += l_ij;
-                if !b[i] {
-                    b[i] = true;
-                    c.push(i);
+    /// One attempt at pymatting's thresholded incomplete Cholesky factorization
+    /// with the given diagonal shift. `matrix` is the CSR representation of
+    /// `L_U`; its rows are also the CSC columns of `L_U^T`, matching pymatting's
+    /// `ichol` input conversion.
+    fn attempt(
+        &mut self,
+        matrix: &CsrMatrix,
+        shift: f64,
+        max_nnz: usize,
+    ) -> std::result::Result<(), IcholFailure> {
+        let n = self.n;
+        let s = &mut self.s;
+        let t = &mut self.t;
+        let l = &mut self.l;
+        let a = &mut self.a;
+        let r = &mut self.r;
+        let b = &mut self.b;
+        let c = &mut self.c;
+        let d = &mut self.d;
+        let lv = &mut self.lv;
+        let lr = &mut self.lr;
+        let lp = &mut self.lp;
+
+        s.fill(0);
+        t.fill(0);
+        l.fill(-1);
+        a.fill(0.0);
+        r.fill(0.0);
+        b.fill(0);
+        c.clear();
+        d.fill(shift);
+        lv.clear();
+        lr.clear();
+        lp.fill(0);
+
+        for j in 0..n {
+            let row_start = matrix.indptr[j] as usize;
+            let row_end = matrix.indptr[j + 1] as usize;
+            for (offset, (&index, &value)) in matrix.indices[row_start..row_end]
+                .iter()
+                .zip(&matrix.values[row_start..row_end])
+                .enumerate()
+            {
+                let i = index as usize;
+                if i == j {
+                    d[j] += value;
+                    t[j] = (row_start + offset + 1) as u32;
+                }
+                if i >= j {
+                    r[j] += value.abs();
                 }
             }
         }
 
-        let mut k = l[j];
-        while k != -1 {
-            let k_usize = k as usize;
-            let mut k0 = s[k_usize];
-            let k1 = lp[k_usize + 1];
-            let k2 = l[k_usize];
-            let l_jk = lv[k0];
-            k0 += 1;
-            if k0 < k1 {
-                s[k_usize] = k0;
-                let i = lr[k0];
-                l[k_usize] = l[i];
-                l[i] = k;
-                for idx in k0..k1 {
-                    let row = lr[idx];
-                    let l_ik = lv[idx];
-                    a[row] -= l_ik * l_jk;
-                    if !b[row] {
-                        b[row] = true;
-                        c.push(row);
+        for j in 0..n {
+            let row_end = matrix.indptr[j + 1] as usize;
+            let row_start = t[j] as usize;
+            for (&index, &l_ij) in matrix.indices[row_start..row_end]
+                .iter()
+                .zip(&matrix.values[row_start..row_end])
+            {
+                let i = index as usize;
+                if l_ij != 0.0 && i > j {
+                    a[i] += l_ij;
+                    let word = i >> 6;
+                    let mask = 1u64 << (i & 63);
+                    if b[word] & mask == 0 {
+                        b[word] |= mask;
+                        c.push(index);
                     }
                 }
             }
-            k = k2;
-        }
 
-        if d[j] <= 0.0 {
-            return Err(IcholFailure::NotPositiveDefinite);
-        }
-        if lv.len() + 1 + c.len() > ICHOL_MAX_NNZ {
-            return Err(IcholFailure::TooManyNonzeros);
-        }
-
-        d[j] = d[j].sqrt();
-        lv.push(d[j]);
-        lr.push(j);
-        s[j] = lv.len();
-
-        c.sort_unstable();
-        for &i in &c {
-            let l_ij = a[i] / d[j];
-            // `diag_keep_discarded` defaults to true in pymatting.
-            d[i] -= l_ij * l_ij;
-            let rel = ICHOL_RELATIVE_DISCARD_THRESHOLD * r[j];
-            if l_ij.abs() > ICHOL_DISCARD_THRESHOLD && a[i].abs() > rel {
-                lv.push(l_ij);
-                lr.push(i);
+            let mut k = l[j];
+            while k != -1 {
+                let k_usize = k as usize;
+                let mut k0 = s[k_usize] as usize;
+                let k1 = lp[k_usize + 1] as usize;
+                let k2 = l[k_usize];
+                let l_jk = lv[k0];
+                k0 += 1;
+                if k0 < k1 {
+                    s[k_usize] = k0 as u32;
+                    let i = lr[k0] as usize;
+                    l[k_usize] = l[i];
+                    l[i] = k;
+                    for (&row_index, &l_ik) in lr[k0..k1].iter().zip(&lv[k0..k1]) {
+                        let row = row_index as usize;
+                        a[row] -= l_ik * l_jk;
+                        let word = row >> 6;
+                        let mask = 1u64 << (row & 63);
+                        if b[word] & mask == 0 {
+                            b[word] |= mask;
+                            c.push(row_index);
+                        }
+                    }
+                }
+                k = k2;
             }
-            a[i] = 0.0;
-            b[i] = false;
-        }
-        c.clear();
-        lp[j + 1] = lv.len();
 
-        if lp[j] + 1 < lp[j + 1] {
-            let i = lr[lp[j] + 1];
-            l[j] = l[i];
-            l[i] = j as isize;
+            if d[j] <= 0.0 {
+                return Err(IcholFailure::NotPositiveDefinite);
+            }
+            ensure_ichol_capacity(lv, lr, 1 + c.len(), max_nnz)?;
+
+            d[j] = d[j].sqrt();
+            let dj = d[j];
+            lv.push(dj);
+            lr.push(j as u32);
+            s[j] = lv.len() as u32;
+
+            c.sort_unstable();
+            let rel = ICHOL_RELATIVE_DISCARD_THRESHOLD * r[j];
+            for &i in c.iter() {
+                let i_usize = i as usize;
+                let a_value = a[i_usize];
+                let l_ij = a_value / dj;
+                // `diag_keep_discarded` defaults to true in pymatting.
+                d[i_usize] -= l_ij * l_ij;
+                if l_ij.abs() > ICHOL_DISCARD_THRESHOLD && a_value.abs() > rel {
+                    lv.push(l_ij);
+                    lr.push(i);
+                }
+                a[i_usize] = 0.0;
+                let word = i_usize >> 6;
+                b[word] &= !(1u64 << (i_usize & 63));
+            }
+            c.clear();
+            lp[j + 1] = lv.len() as u32;
+
+            if lp[j] + 1 < lp[j + 1] {
+                let i = lr[(lp[j] + 1) as usize] as usize;
+                l[j] = l[i];
+                l[i] = j as i32;
+            }
         }
+        Ok(())
     }
 
-    Ok(IcholFactor {
-        n,
-        values: lv,
-        indices: lr,
-        indptr: lp,
-    })
+    fn into_factor(self, n: usize) -> IcholFactor {
+        IcholFactor {
+            n,
+            values: self.lv,
+            indices: self.lr,
+            indptr: self.lp,
+        }
+    }
+}
+
+/// Grow the ICHOL factor buffers in bounded chunks without overshooting the
+/// configured non-zero budget.
+fn ensure_ichol_capacity(
+    lv: &mut Vec<f64>,
+    lr: &mut Vec<u32>,
+    additional: usize,
+    max_nnz: usize,
+) -> std::result::Result<(), IcholFailure> {
+    let needed = lv.len().saturating_add(additional);
+    if needed > max_nnz {
+        return Err(IcholFailure::TooManyNonzeros);
+    }
+    if needed <= lv.capacity() && needed <= lr.capacity() {
+        return Ok(());
+    }
+    let current = lv.capacity().max(lr.capacity());
+    let target = current.saturating_add(current / 2).max(needed).min(max_nnz);
+    if target > lv.capacity() {
+        lv.reserve_exact(target - lv.len());
+    }
+    if target > lr.capacity() {
+        lr.reserve_exact(target - lr.len());
+    }
+    Ok(())
 }
 
 /// Compute pymatting-compatible ICHOL preconditioner, trying the configured
-/// diagonal shifts in order. Returns `None` when all shifts fail.
-fn ichol_factor(matrix: &CsrMatrix) -> Option<IcholFactor> {
+/// diagonal shifts in order. Returns `Ok(None)` when all shifts fail due to
+/// non-positive pivots and an error when the factor exceeds the non-zero
+/// budget.
+fn ichol_factor(matrix: &CsrMatrix) -> Result<Option<IcholFactor>> {
+    let n = matrix.n;
+    if n > u32::MAX as usize || n > i32::MAX as usize {
+        return Err(RembgError::Matting(format!(
+            "matting system has too many unknowns for compact indices: {n}"
+        )));
+    }
+    if n == 0 {
+        return Ok(Some(IcholFactor {
+            n,
+            values: Vec::new(),
+            indices: Vec::new(),
+            indptr: vec![0],
+        }));
+    }
+    let initial_capacity = matrix.values.len().saturating_add(n).min(ICHOL_MAX_NNZ);
+    let mut workspace = IcholWorkspace::new(n, initial_capacity);
     for shift in ICHOL_SHIFTS {
-        match ichol_attempt(matrix, shift) {
-            Ok(factor) => return Some(factor),
+        match workspace.attempt(matrix, shift, ICHOL_MAX_NNZ) {
+            Ok(()) => return Ok(Some(workspace.into_factor(n))),
             Err(IcholFailure::NotPositiveDefinite) => {}
-            Err(IcholFailure::TooManyNonzeros) => return None,
+            Err(IcholFailure::TooManyNonzeros) => {
+                return Err(RembgError::Matting(format!(
+                    "incomplete Cholesky factorization exceeded the {ICHOL_MAX_NNZ} non-zero entry limit"
+                )));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Solve `L_U x = b` for the unknown pixels with ICHOL-preconditioned
@@ -444,9 +601,21 @@ fn solve_sparse_unknowns(matrix: &CsrMatrix, factor: &IcholFactor, b: &[f64]) ->
                 "conjugate gradient produced a non-finite step".into(),
             ));
         }
-        for k in 0..m {
-            x[k] += step * p[k];
-            r[k] -= step * ap[k];
+        if m >= 4096 {
+            x.par_iter_mut()
+                .zip(r.par_iter_mut())
+                .zip(p.par_iter().zip(ap.par_iter()))
+                .for_each(|((x_value, r_value), (&p_value, &ap_value))| {
+                    *x_value += step * p_value;
+                    *r_value -= step * ap_value;
+                });
+        } else {
+            for ((x_value, r_value), (&p_value, &ap_value)) in
+                x.iter_mut().zip(r.iter_mut()).zip(p.iter().zip(ap.iter()))
+            {
+                *x_value += step * p_value;
+                *r_value -= step * ap_value;
+            }
         }
 
         let norm_r = dot(&r, &r).sqrt();
@@ -473,8 +642,16 @@ fn solve_sparse_unknowns(matrix: &CsrMatrix, factor: &IcholFactor, b: &[f64]) ->
                 "conjugate gradient produced a non-finite direction".into(),
             ));
         }
-        for k in 0..m {
-            p[k] = z[k] + beta * p[k];
+        if m >= 4096 {
+            p.par_iter_mut()
+                .zip(z.par_iter())
+                .for_each(|(p_value, &z_value)| {
+                    *p_value = z_value + beta * *p_value;
+                });
+        } else {
+            for (p_value, &z_value) in p.iter_mut().zip(z.iter()) {
+                *p_value = z_value + beta * *p_value;
+            }
         }
         rz = rz_new;
     }
@@ -554,9 +731,21 @@ fn solve_unknowns(
                 "conjugate gradient produced a non-finite step".into(),
             ));
         }
-        for k in 0..m {
-            x[k] += step * p[k];
-            r[k] -= step * ap[k];
+        if m >= 4096 {
+            x.par_iter_mut()
+                .zip(r.par_iter_mut())
+                .zip(p.par_iter().zip(ap.par_iter()))
+                .for_each(|((x_value, r_value), (&p_value, &ap_value))| {
+                    *x_value += step * p_value;
+                    *r_value -= step * ap_value;
+                });
+        } else {
+            for ((x_value, r_value), (&p_value, &ap_value)) in
+                x.iter_mut().zip(r.iter_mut()).zip(p.iter().zip(ap.iter()))
+            {
+                *x_value += step * p_value;
+                *r_value -= step * ap_value;
+            }
         }
 
         let norm_r = dot(&r, &r).sqrt();
@@ -659,6 +848,34 @@ const STENCIL_STRIDE: usize = 25;
 /// Slot index of the center `(dy, dx) = (0, 0)` in a 5x5 stencil.
 const STENCIL_DIAGONAL: usize = 12;
 
+/// Check the sparse-system working-set budget for an unknown-pixel count.
+fn check_sparse_budget(unknown_count: usize) -> Result<()> {
+    check_sparse_budget_with_limit(unknown_count, MAX_SPARSE_BYTES)
+}
+
+/// Budget check with an explicit byte limit, shared with unit tests.
+fn check_sparse_budget_with_limit(unknown_count: usize, max_bytes: usize) -> Result<()> {
+    let Some(estimated_bytes) = unknown_count.checked_mul(ESTIMATED_BYTES_PER_UNKNOWN) else {
+        return Err(RembgError::Matting(format!(
+            "matting problem too large: {unknown_count} unknown pixels exceed the solver budget"
+        )));
+    };
+    if estimated_bytes > max_bytes {
+        return Err(RembgError::Matting(format!(
+            "matting problem too large: {unknown_count} unknown pixels need about {} MiB \
+             (limit {} MiB); reduce the unknown region or erode size",
+            estimated_bytes.div_ceil(1024 * 1024),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    if unknown_count > u32::MAX as usize || unknown_count > i32::MAX as usize {
+        return Err(RembgError::Matting(format!(
+            "matting problem has too many unknown pixels for compact indices: {unknown_count}"
+        )));
+    }
+    Ok(())
+}
+
 /// Build the sparse unknown-pixel Laplacian `L_U` and right-hand side `b`.
 ///
 /// Only rows belonging to unknown pixels are assembled. Entries are
@@ -671,9 +888,10 @@ fn build_sparse_system(
     is_known: &[bool],
     is_fg: &[bool],
     unknown_pixels: &[usize],
-    unknown_index: &[usize],
+    unknown_index: &[u32],
 ) -> Result<Option<SparseSystem>> {
     let unknown_count = unknown_pixels.len();
+    check_sparse_budget(unknown_count)?;
     let mut stencils = vec![0.0_f64; unknown_count * STENCIL_STRIDE];
     let mut any_window = false;
 
@@ -694,14 +912,14 @@ fn build_sparse_system(
                         let xi = cx + dxi - 1;
                         let pixel_i = yi * width + xi;
                         let ui = unknown_index[pixel_i];
-                        if ui == usize::MAX {
+                        if ui == u32::MAX {
                             continue;
                         }
                         let ci = centered[dyi * 3 + dxi];
                         let c0 = m[0] * ci[0] + m[1] * ci[1] + m[2] * ci[2];
                         let c1 = m[1] * ci[0] + m[3] * ci[1] + m[4] * ci[2];
                         let c2 = m[2] * ci[0] + m[4] * ci[1] + m[5] * ci[2];
-                        let base = ui * STENCIL_STRIDE;
+                        let base = (ui as usize) * STENCIL_STRIDE;
 
                         for dyj in 0..3 {
                             for dxj in 0..3 {
@@ -724,9 +942,9 @@ fn build_sparse_system(
         return Ok(None);
     }
 
-    let mut indptr = Vec::with_capacity(unknown_count + 1);
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
+    let mut indptr: Vec<u32> = Vec::with_capacity(unknown_count + 1);
+    let mut indices: Vec<u32> = Vec::new();
+    let mut values: Vec<f64> = Vec::new();
     let mut b = vec![0.0_f64; unknown_count];
     indptr.push(0);
 
@@ -767,7 +985,10 @@ fn build_sparse_system(
                 }
             }
         }
-        indptr.push(indices.len());
+        let row_end = u32::try_from(indices.len()).map_err(|_| {
+            RembgError::Matting("matting sparse matrix exceeds u32 index range".into())
+        })?;
+        indptr.push(row_end);
 
         let rhs = -rhs_sum;
         if !rhs.is_finite() {
@@ -807,6 +1028,22 @@ fn write_alpha_solution(
     Ok(())
 }
 
+/// Build the ICHOL preconditioner and solve the sparse system, writing the
+/// solution into `alpha`. Returns `Ok(false)` when all ICHOL shifts fail due
+/// to non-positive pivots.
+fn solve_sparse_with_ichol(
+    system: &SparseSystem,
+    unknown_pixels: &[usize],
+    alpha: &mut [f32],
+) -> Result<bool> {
+    let Some(factor) = ichol_factor(&system.matrix)? else {
+        return Ok(false);
+    };
+    let solution = solve_sparse_unknowns(&system.matrix, &factor, &system.b)?;
+    write_alpha_solution(alpha, unknown_pixels, &solution)?;
+    Ok(true)
+}
+
 /// Estimate alpha from an RGB image and trimap using closed-form matting.
 ///
 /// `image` is 8-bit RGB and `trimap` uses 0 (background), 128 (unknown) and
@@ -827,38 +1064,19 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
         return Ok(Vec::new());
     }
 
-    let image_f: Vec<[f64; 3]> = image
-        .pixels()
-        .map(|pixel| {
-            [
-                f64::from(pixel[0]) / 255.0,
-                f64::from(pixel[1]) / 255.0,
-                f64::from(pixel[2]) / 255.0,
-            ]
-        })
-        .collect();
-
-    let mut is_fg = vec![false; n];
-    let mut is_known = vec![false; n];
-    let mut unknown_index = vec![usize::MAX; n];
-    let mut unknown_pixels = Vec::new();
-    let mut alpha = vec![0.0_f32; n];
+    // Count trimap regions before allocating solver buffers so invalid or
+    // oversized trimaps fail cheaply.
     let mut foreground_count = 0usize;
     let mut background_count = 0usize;
-
-    for (index, pixel) in trimap.pixels().enumerate() {
+    let mut unknown_count = 0usize;
+    for pixel in trimap.pixels() {
         let value = pixel[0];
         if value >= FG_TRIMAP_THRESHOLD {
-            is_fg[index] = true;
-            is_known[index] = true;
-            alpha[index] = 1.0;
             foreground_count += 1;
         } else if value <= BG_TRIMAP_THRESHOLD {
-            is_known[index] = true;
             background_count += 1;
         } else {
-            unknown_index[index] = unknown_pixels.len();
-            unknown_pixels.push(index);
+            unknown_count += 1;
         }
     }
 
@@ -876,8 +1094,47 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
     }
 
     // Nothing to solve when every pixel is fixed by the trimap.
-    if unknown_pixels.is_empty() {
+    if unknown_count == 0 {
+        let mut alpha = vec![0.0_f32; n];
+        for (index, pixel) in trimap.pixels().enumerate() {
+            if pixel[0] >= FG_TRIMAP_THRESHOLD {
+                alpha[index] = 1.0;
+            }
+        }
         return Ok(alpha);
+    }
+
+    check_sparse_budget(unknown_count)?;
+
+    let image_f: Vec<[f64; 3]> = image
+        .pixels()
+        .map(|pixel| {
+            [
+                f64::from(pixel[0]) / 255.0,
+                f64::from(pixel[1]) / 255.0,
+                f64::from(pixel[2]) / 255.0,
+            ]
+        })
+        .collect();
+
+    let mut is_fg = vec![false; n];
+    let mut is_known = vec![false; n];
+    let mut unknown_index = vec![u32::MAX; n];
+    let mut unknown_pixels = Vec::with_capacity(unknown_count);
+    let mut alpha = vec![0.0_f32; n];
+
+    for (index, pixel) in trimap.pixels().enumerate() {
+        let value = pixel[0];
+        if value >= FG_TRIMAP_THRESHOLD {
+            is_fg[index] = true;
+            is_known[index] = true;
+            alpha[index] = 1.0;
+        } else if value <= BG_TRIMAP_THRESHOLD {
+            is_known[index] = true;
+        } else {
+            unknown_index[index] = unknown_pixels.len() as u32;
+            unknown_pixels.push(index);
+        }
     }
 
     let Some(system) = build_sparse_system(
@@ -896,14 +1153,29 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
         return Ok(alpha);
     };
 
-    if let Some(factor) = ichol_factor(&system.matrix) {
-        let solution = solve_sparse_unknowns(&system.matrix, &factor, &system.b)?;
-        write_alpha_solution(&mut alpha, &unknown_pixels, &solution)?;
+    if unknown_pixels.len() > MAX_JACOBI_FALLBACK_UNKNOWNS {
+        // Large systems never use the matrix-free fallback, so release the
+        // image/mask buffers before allocating the ICHOL factor.
+        drop(image_f);
+        drop(is_fg);
+        drop(is_known);
+        drop(unknown_index);
+        if solve_sparse_with_ichol(&system, &unknown_pixels, &mut alpha)? {
+            return Ok(alpha);
+        }
+        return Err(RembgError::Matting(format!(
+            "incomplete Cholesky factorization failed for all shifts on {} unknown pixels \
+             (matrix-free fallback limit is {MAX_JACOBI_FALLBACK_UNKNOWNS} unknown pixels)",
+            unknown_pixels.len()
+        )));
+    }
+
+    if solve_sparse_with_ichol(&system, &unknown_pixels, &mut alpha)? {
         return Ok(alpha);
     }
 
     // Fallback to the matrix-free Jacobi-preconditioned solver when the
-    // incomplete Cholesky factorization cannot be built.
+    // incomplete Cholesky factorization cannot be built on a small system.
     let (windows, diagonal) = build_windows(&image_f, width, height, &is_known)?;
     if windows.is_empty() {
         return Ok(alpha);
@@ -1486,12 +1758,12 @@ mod tests {
         assert_eq!(CG_ATOL, 0.0);
     }
 
-    fn unknown_split(is_known: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    fn unknown_split(is_known: &[bool]) -> (Vec<usize>, Vec<u32>) {
         let mut unknown_pixels = Vec::new();
-        let mut unknown_index = vec![usize::MAX; is_known.len()];
+        let mut unknown_index = vec![u32::MAX; is_known.len()];
         for (index, &known) in is_known.iter().enumerate() {
             if !known {
-                unknown_index[index] = unknown_pixels.len();
+                unknown_index[index] = unknown_pixels.len() as u32;
                 unknown_pixels.push(index);
             }
         }
@@ -1607,7 +1879,7 @@ mod tests {
             }
         }
 
-        let factor = ichol_factor(&system.matrix).unwrap();
+        let factor = ichol_factor(&system.matrix).unwrap().unwrap();
         let actual = solve_sparse_unknowns(&system.matrix, &factor, &system.b).unwrap();
         let expected = solve_unknowns(&unknown_pixels, &inv_diag, &b, width, n, &windows).unwrap();
         assert_eq!(actual.len(), expected.len());
@@ -1640,5 +1912,77 @@ mod tests {
         let mut pre = vec![0.0_f64; m];
         factor.apply(&probe, &mut pre);
         assert!(dot(&probe, &pre) > 0.0);
+    }
+
+    fn diagonal_csr(values: &[f64]) -> CsrMatrix {
+        let n = values.len();
+        CsrMatrix {
+            n,
+            indptr: (0..=n).map(|i| i as u32).collect(),
+            indices: (0..n).map(|i| i as u32).collect(),
+            values: values.to_vec(),
+        }
+    }
+
+    #[test]
+    fn sparse_budget_rejects_oversized_problems() {
+        assert!(check_sparse_budget_with_limit(0, 0).is_ok());
+        let limit = 10 * ESTIMATED_BYTES_PER_UNKNOWN;
+        assert!(check_sparse_budget_with_limit(10, limit).is_ok());
+        let err = check_sparse_budget_with_limit(11, limit).unwrap_err();
+        assert!(matches!(err, RembgError::Matting(_)));
+        assert!(err.to_string().contains("too large"), "{err}");
+
+        let max_unknown = MAX_SPARSE_BYTES / ESTIMATED_BYTES_PER_UNKNOWN;
+        assert!(check_sparse_budget(max_unknown).is_ok());
+        let err = check_sparse_budget(max_unknown + 1).unwrap_err();
+        assert!(matches!(err, RembgError::Matting(_)));
+        assert!(err.to_string().contains("unknown pixels"), "{err}");
+        assert!(check_sparse_budget_with_limit(usize::MAX, MAX_SPARSE_BYTES).is_err());
+    }
+
+    #[test]
+    fn ichol_workspace_reuses_buffers_across_shifts_bit_exactly() {
+        let matrix = diagonal_csr(&[1.0, 1.0, -1e-5]);
+        let mut workspace = IcholWorkspace::new(matrix.n, 1);
+        assert!(matches!(
+            workspace.attempt(&matrix, 0.0, 64),
+            Err(IcholFailure::NotPositiveDefinite)
+        ));
+        assert_eq!(workspace.lv.len(), 2);
+        let retained_capacity = workspace.lv.capacity();
+        assert!(retained_capacity >= 2);
+        assert!(workspace.attempt(&matrix, 1e-4, 64).is_ok());
+        let reused = workspace.into_factor(matrix.n);
+        assert!(reused.values.capacity() >= retained_capacity);
+
+        let mut fresh_workspace = IcholWorkspace::new(matrix.n, 1);
+        assert!(fresh_workspace.attempt(&matrix, 1e-4, 64).is_ok());
+        let fresh = fresh_workspace.into_factor(matrix.n);
+        assert_eq!(reused.indptr, fresh.indptr);
+        assert_eq!(reused.indices, fresh.indices);
+        let reused_bits: Vec<u64> = reused.values.iter().map(|v| v.to_bits()).collect();
+        let fresh_bits: Vec<u64> = fresh.values.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(reused_bits, fresh_bits);
+        assert_eq!(
+            reused.values[0].to_bits(),
+            (1.0_f64 + 1e-4).sqrt().to_bits()
+        );
+        assert_eq!(
+            reused.values[2].to_bits(),
+            (-1e-5_f64 + 1e-4).sqrt().to_bits()
+        );
+    }
+
+    #[test]
+    fn ichol_workspace_reports_nnz_budget_exhaustion() {
+        let matrix = diagonal_csr(&[1.0, 1.0, 1.0]);
+        let mut workspace = IcholWorkspace::new(matrix.n, 4);
+        assert!(matches!(
+            workspace.attempt(&matrix, 0.0, 2),
+            Err(IcholFailure::TooManyNonzeros)
+        ));
+        let mut workspace = IcholWorkspace::new(matrix.n, 4);
+        assert!(workspace.attempt(&matrix, 0.0, 3).is_ok());
     }
 }

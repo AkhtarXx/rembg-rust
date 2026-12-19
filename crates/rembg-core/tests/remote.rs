@@ -16,13 +16,14 @@ use image::{
 use rembg_core::error::RembgError;
 use rembg_core::image_ops::{encode_png, load_image};
 use rembg_core::remote::atlascloud::{
-    API_BASE, AtlasCloudSession, DEFAULT_MODEL, DEFAULT_TIMEOUT, GENERATE_URL, MAX_UPLOAD_BYTES,
+    API_BASE, AtlasCloudSession, DEFAULT_MODEL, DEFAULT_TIMEOUT, GENERATE_URL, MAX_MODEL_ID_LEN,
+    MAX_POLL_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS as ATLASCLOUD_MAX_TIMEOUT, MAX_UPLOAD_BYTES,
     POLL_INTERVAL, POLL_TIMEOUT, PREDICTION_URL, USER_AGENT,
 };
 use rembg_core::remote::withoutbg::{
     API_URL, DEFAULT_TIMEOUT as WITHOUTBG_DEFAULT_TIMEOUT,
-    MAX_UPLOAD_BYTES as WITHOUTBG_MAX_UPLOAD_BYTES, USER_AGENT as WITHOUTBG_USER_AGENT,
-    WithoutBgSession,
+    MAX_TIMEOUT_SECONDS as WITHOUTBG_MAX_TIMEOUT, MAX_UPLOAD_BYTES as WITHOUTBG_MAX_UPLOAD_BYTES,
+    USER_AGENT as WITHOUTBG_USER_AGENT, WithoutBgSession,
 };
 use rembg_core::session::{PredictOptions, Session, SessionOptions};
 use serde_json::{Value, json};
@@ -1090,6 +1091,296 @@ fn atlascloud_transport_error_is_wrapped() {
             err.to_string().contains("atlascloud API request failed:"),
             "{err}"
         );
+    });
+}
+
+#[test]
+fn atlascloud_rejects_private_output_urls() {
+    let private_urls = [
+        "https://127.0.0.1/x.png",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/x.png",
+        "https://172.16.0.1/x.png",
+        "https://192.168.1.1/x.png",
+        "https://[::1]/x.png",
+        "https://[::ffff:127.0.0.1]/x.png",
+        "https://[::ffff:169.254.169.254]/x.png",
+        "https://[2002:7f00:1::]/x.png",
+        "https://[64:ff9b::7f00:1]/x.png",
+        "https://localhost/x.png",
+    ];
+    for output_url in private_urls {
+        with_env(Some("sk_test"), Some("apikey_test"), None, || {
+            let server = TestServer::start(|_| {
+                vec![
+                    TestResponse::json(200, json!({"data": {"id": "req-1"}})),
+                    TestResponse::json(
+                        200,
+                        json!({"data": {"status": "completed", "outputs": [output_url]}}),
+                    ),
+                ]
+            });
+            let session = AtlasCloudSession::new(&SessionOptions::default())
+                .unwrap()
+                .with_api_base(server.base_url())
+                .with_poll_interval(Duration::ZERO);
+
+            let err = session
+                .predict(&rgb_image(8, 8), &PredictOptions::default())
+                .unwrap_err();
+            assert!(
+                matches!(err, RembgError::Remote(_)),
+                "{output_url}: {err:?}"
+            );
+            assert_eq!(server.requests().len(), 2, "{output_url}");
+        });
+    }
+}
+
+#[test]
+fn atlascloud_allow_http_output_does_not_bypass_ssrf_guard() {
+    for output_url in [
+        "https://127.0.0.1/x.png",
+        "http://169.254.169.254/x.png",
+        "http://10.0.0.1/x.png",
+    ] {
+        with_env(Some("sk_test"), Some("apikey_test"), None, || {
+            let server = TestServer::start(|_| {
+                vec![
+                    TestResponse::json(200, json!({"data": {"id": "req-1"}})),
+                    TestResponse::json(
+                        200,
+                        json!({"data": {"status": "completed", "outputs": [output_url]}}),
+                    ),
+                ]
+            });
+            let session = AtlasCloudSession::new(&SessionOptions::default())
+                .unwrap()
+                .with_api_base(server.base_url())
+                .with_poll_interval(Duration::ZERO)
+                .with_allow_http_output(true);
+
+            let err = session
+                .predict(&rgb_image(8, 8), &PredictOptions::default())
+                .unwrap_err();
+            assert!(
+                matches!(err, RembgError::Remote(_)),
+                "{output_url}: {err:?}"
+            );
+            assert_eq!(server.requests().len(), 2, "{output_url}");
+        });
+    }
+}
+
+#[test]
+fn remote_timeout_and_poll_timeout_bounds_are_enforced() {
+    with_env(Some("sk_test"), Some("apikey_test"), None, || {
+        let ok = WithoutBgSession::new(&SessionOptions {
+            timeout: Some(WITHOUTBG_MAX_TIMEOUT),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        assert_eq!(ok.timeout(), Duration::from_secs_f64(WITHOUTBG_MAX_TIMEOUT));
+        let err = WithoutBgSession::new(&SessionOptions {
+            timeout: Some(WITHOUTBG_MAX_TIMEOUT + 0.1),
+            ..SessionOptions::default()
+        })
+        .unwrap_err();
+        assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("timeout"), "{err}");
+
+        let ok = AtlasCloudSession::new(&SessionOptions {
+            timeout: Some(ATLASCLOUD_MAX_TIMEOUT),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        assert_eq!(
+            ok.timeout(),
+            Duration::from_secs_f64(ATLASCLOUD_MAX_TIMEOUT)
+        );
+        for bad in [ATLASCLOUD_MAX_TIMEOUT + 0.1, 600.0, 1e9] {
+            let err = AtlasCloudSession::new(&SessionOptions {
+                timeout: Some(bad),
+                ..SessionOptions::default()
+            })
+            .unwrap_err();
+            assert!(matches!(err, RembgError::InvalidInput(_)), "{bad}: {err:?}");
+            assert!(err.to_string().contains("timeout"), "{bad}: {err}");
+        }
+
+        let ok = AtlasCloudSession::new(&SessionOptions {
+            poll_timeout: Some(MAX_POLL_TIMEOUT_SECONDS),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        assert_eq!(ok.poll_timeout(), MAX_POLL_TIMEOUT_SECONDS);
+        for bad in [MAX_POLL_TIMEOUT_SECONDS + 0.1, 3600.0, 1e9] {
+            let err = AtlasCloudSession::new(&SessionOptions {
+                poll_timeout: Some(bad),
+                ..SessionOptions::default()
+            })
+            .unwrap_err();
+            assert!(matches!(err, RembgError::InvalidInput(_)), "{bad}: {err:?}");
+            assert!(err.to_string().contains("poll_timeout"), "{bad}: {err}");
+        }
+    });
+}
+
+#[test]
+fn atlascloud_model_id_validation_bounds_length_and_charset() {
+    with_env(Some("sk_test"), Some("apikey_test"), None, || {
+        let longest = "a".repeat(MAX_MODEL_ID_LEN);
+        let session = AtlasCloudSession::new(&SessionOptions {
+            model: Some(longest.clone()),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        assert_eq!(session.model(), longest);
+
+        let valid_chars = "vendor/model_v1.2-beta";
+        let session = AtlasCloudSession::new(&SessionOptions {
+            model: Some(valid_chars.to_owned()),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        assert_eq!(session.model(), valid_chars);
+
+        let too_long = "a".repeat(MAX_MODEL_ID_LEN + 1);
+        for bad in [
+            too_long.as_str(),
+            "bad model",
+            "bad;model",
+            "model?x",
+            "mod\u{e9}l",
+            "vendor//model",
+            "../evil",
+            "vendor/../evil",
+            "vendor/",
+        ] {
+            let err = AtlasCloudSession::new(&SessionOptions {
+                model: Some(bad.to_owned()),
+                ..SessionOptions::default()
+            })
+            .unwrap_err();
+            assert!(matches!(err, RembgError::InvalidInput(_)), "{bad}: {err:?}");
+            assert!(err.to_string().contains("model"), "{bad}: {err}");
+        }
+    });
+
+    with_env(
+        Some("sk_test"),
+        Some("apikey_test"),
+        Some("bad model"),
+        || {
+            let err = AtlasCloudSession::new(&SessionOptions::default()).unwrap_err();
+            assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+            assert!(err.to_string().contains("model"), "{err}");
+        },
+    );
+}
+
+fn rgb16_image(width: u32, height: u32) -> DynamicImage {
+    let buffer: image::ImageBuffer<Rgb<u16>, Vec<u16>> =
+        image::ImageBuffer::from_fn(width, height, |x, y| {
+            Rgb([
+                (x * 1000) as u16,
+                (y * 2000) as u16,
+                if (x + y) % 2 == 0 { 65535 } else { 32768 },
+            ])
+        });
+    DynamicImage::ImageRgb16(buffer)
+}
+
+fn rgba16_image(width: u32, height: u32) -> DynamicImage {
+    let buffer: image::ImageBuffer<Rgba<u16>, Vec<u16>> =
+        image::ImageBuffer::from_fn(width, height, |x, y| {
+            Rgba([
+                (x * 1000) as u16,
+                (y * 2000) as u16,
+                32768,
+                if (x + y) % 2 == 0 { 65535 } else { 16384 },
+            ])
+        });
+    DynamicImage::ImageRgba16(buffer)
+}
+
+#[test]
+fn withoutbg_16bit_inputs_upload_as_8bit_png() {
+    with_env(Some("sk_test"), Some("apikey_test"), None, || {
+        let server = TestServer::start(|_| {
+            vec![
+                TestResponse::png(200, &gray_mask_image(40, 30, 200)),
+                TestResponse::png(200, &gray_mask_image(40, 30, 200)),
+            ]
+        });
+        let session = WithoutBgSession::new(&SessionOptions::default())
+            .unwrap()
+            .with_api_url(&format!("{}/alpha", server.base_url()));
+
+        for (image, expected_rgba) in [(rgb16_image(40, 30), false), (rgba16_image(40, 30), true)] {
+            let masks = session.predict(&image, &PredictOptions::default()).unwrap();
+            assert_eq!(masks[0].dimensions(), (40, 30));
+            let requests = server.requests();
+            let request = requests.last().expect("upload request");
+            let content_type = request.header("content-type").unwrap();
+            let payload = multipart_file_payload(request, content_type);
+            let uploaded = load_image(payload).unwrap();
+            assert_eq!(uploaded.dimensions(), (40, 30));
+            if expected_rgba {
+                assert!(matches!(uploaded, DynamicImage::ImageRgba8(_)));
+            } else {
+                assert!(matches!(uploaded, DynamicImage::ImageRgb8(_)));
+            }
+        }
+    });
+}
+
+#[test]
+fn atlascloud_16bit_inputs_upload_as_8bit_png() {
+    with_env(Some("sk_test"), Some("apikey_test"), None, || {
+        let cutout_png = png_bytes(&DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            40,
+            30,
+            Rgba([1, 2, 3, 200]),
+        )));
+        let server = TestServer::start(|base| {
+            let output = format!("{base}/out.png");
+            let completed = json!({"data": {"status": "completed", "outputs": [output]}});
+            vec![
+                TestResponse::json(200, json!({"data": {"id": "req-1"}})),
+                TestResponse::json(200, completed.clone()),
+                TestResponse::raw(200, "image/png", &cutout_png),
+                TestResponse::json(200, json!({"data": {"id": "req-2"}})),
+                TestResponse::json(200, completed),
+                TestResponse::raw(200, "image/png", &cutout_png),
+            ]
+        });
+        let session = AtlasCloudSession::new(&SessionOptions::default())
+            .unwrap()
+            .with_api_base(server.base_url())
+            .with_poll_interval(Duration::ZERO)
+            .with_allow_http_output(true);
+
+        for (image, expected_rgba) in [(rgb16_image(40, 30), false), (rgba16_image(40, 30), true)] {
+            let masks = session.predict(&image, &PredictOptions::default()).unwrap();
+            assert_eq!(masks[0].dimensions(), (40, 30));
+            let requests = server.requests();
+            let submit = &requests[requests.len() - 3];
+            let body: Value = serde_json::from_slice(&submit.body).unwrap();
+            let encoded = body["image"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("data:image/png;base64,")
+                .unwrap();
+            let png = STANDARD.decode(encoded).unwrap();
+            let uploaded = load_image(&png).unwrap();
+            assert_eq!(uploaded.dimensions(), (40, 30));
+            if expected_rgba {
+                assert!(matches!(uploaded, DynamicImage::ImageRgba8(_)));
+            } else {
+                assert!(matches!(uploaded, DynamicImage::ImageRgb8(_)));
+            }
+        }
     });
 }
 
