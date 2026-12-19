@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use image::ColorType;
+use rembg_core::onnx::MAX_SESSION_REPLICAS;
 use tempfile::TempDir;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -181,6 +182,18 @@ fn root_help_lists_subcommands_and_subcommand_help_works() {
         .output()
         .expect("run rembg d --help");
     assert!(d_help.status.success());
+}
+
+#[test]
+fn s_rejects_session_replicas_above_cap() {
+    let too_many = (MAX_SESSION_REPLICAS + 1).to_string();
+    let output = Command::new(bin())
+        .args(["s", "--session-replicas", &too_many])
+        .output()
+        .expect("run rembg s");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("session-replicas"), "{stderr}");
 }
 
 // ---------------------------------------------------------------------------

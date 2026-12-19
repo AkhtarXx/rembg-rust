@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use image::{DynamicImage, Luma, Rgb, RgbImage};
+use rembg_core::onnx::MAX_SESSION_REPLICAS;
 use rembg_core::{
     BoxSession, Mask, PredictOptions, RembgError, Result, Session, SessionFactory, SessionOptions,
     VERSION,
@@ -344,6 +345,20 @@ fn raw_multipart_body(
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     body
+}
+
+async fn raw_post_with_query(base: &str, query: &str, boundary: &str, body: &[u8]) -> String {
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/remove?{query} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 async fn raw_chunked_post(base: &str, boundary: &str, chunks: &[Vec<u8>]) -> String {
@@ -1886,9 +1901,11 @@ async fn multipart_extras_overhead_and_field_count_limits_are_enforced() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn session_replicas_config_and_extras_reach_factory_and_cache() {
+async fn server_session_replicas_config_wins_over_client_extras() {
     let png = tiny_png();
     let client = client();
+
+    // Server config 2: client extras cannot override it or churn the cache.
     let (factory, trait_factory) = recording_factory();
     let config = ServerConfig {
         session_replicas: Some(2),
@@ -1902,7 +1919,8 @@ async fn session_replicas_config_and_extras_reach_factory_and_cache() {
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].options.session_replicas, Some(2));
 
-    // Extras override the server config and produce a distinct cache key.
+    // A valid client value is accepted syntactically but ignored; the
+    // overridden option matches the cached session, so it is reused.
     let extras = json!({ "session_replicas": 3 }).to_string();
     let response = post(
         &client,
@@ -1914,11 +1932,11 @@ async fn session_replicas_config_and_extras_reach_factory_and_cache() {
     .await;
     assert_eq!(response.status().as_u16(), 200);
     let created = factory.created();
-    assert_eq!(created.len(), 2);
-    assert_eq!(created[1].options.session_replicas, Some(3));
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].options.session_replicas, Some(2));
 
-    // Invalid extras value is rejected as a client error.
-    for bad in ["0", "-1", "\"two\"", "1.5"] {
+    // Invalid extras values, including values above the hard cap, are rejected.
+    for bad in ["0", "-1", "\"two\"", "1.5", "1000"] {
         let extras = format!("{{\"session_replicas\": {bad}}}");
         let response = post(
             &client,
@@ -1929,7 +1947,103 @@ async fn session_replicas_config_and_extras_reach_factory_and_cache() {
         )
         .await;
         assert_eq!(response.status().as_u16(), 400, "extras {extras}");
+        let detail = json_detail(response).await;
+        assert!(
+            detail.contains("session_replicas"),
+            "detail for {extras}: {detail}"
+        );
     }
+    handle.abort();
+
+    // Server config 1: a client requesting 2 still gets 1.
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        session_replicas: Some(1),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+    let extras = json!({ "session_replicas": 2 }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "u2net",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let created = factory.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].options.session_replicas, Some(1));
+    handle.abort();
+
+    // Server config None (automatic): a client value cannot force replicas.
+    let (factory, trait_factory) = recording_factory();
+    let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+    let extras = json!({ "session_replicas": 2 }).to_string();
+    let response = post(
+        &client,
+        &base,
+        &png,
+        "u2net",
+        &[("extras", extras.as_str())],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let created = factory.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].options.session_replicas, None);
+    handle.abort();
+
+    // Out-of-range server config is clamped when the app is built.
+    let (factory, trait_factory) = recording_factory();
+    let config = ServerConfig {
+        session_replicas: Some(usize::MAX),
+        ..ServerConfig::default()
+    };
+    let (base, handle) = spawn_server(config, trait_factory).await;
+    let response = post(&client, &base, &png, "u2net", &[]).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let created = factory.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].options.session_replicas,
+        Some(MAX_SESSION_REPLICAS)
+    );
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_query_extras_are_rejected() {
+    let png = tiny_png();
+    let client = client();
+    let (factory, trait_factory) = recording_factory();
+    let (base, handle) = spawn_server(ServerConfig::default(), trait_factory).await;
+
+    let oversized = "x".repeat(256 * 1024 + 1);
+    let body = raw_multipart_body("x", &[("model", "u2net")], Some(("a.png", &png)));
+    let response = raw_post_with_query(&base, &format!("extras={oversized}"), "x", &body).await;
+    // Hyper rejects very long request targets with 414 before routing; a
+    // request that reaches the handler with oversized extras gets 413. Either
+    // way the request is refused before any session is built.
+    assert!(
+        response.starts_with("HTTP/1.1 413") || response.starts_with("HTTP/1.1 414"),
+        "unexpected response: {}",
+        response.chars().take(200).collect::<String>()
+    );
+    assert!(factory.created().is_empty());
+
+    // Normal extras passed through the query string still work.
+    let response = post_form(
+        &client,
+        &base,
+        &[("model", "u2net")],
+        Some(("a.png", &png)),
+        &[("extras", r#"{"putalpha": true}"#)],
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(factory.created().len(), 1);
     handle.abort();
 }
 

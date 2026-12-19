@@ -4,8 +4,8 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use rembg_server::ssrf::{
-    FetchError, fetch_url, is_blocked_ip, resolve_public_ips, unwrap_ipv6, validate_url,
-    validate_url_syntax,
+    FetchError, RESOLVE_TIMEOUT, fetch_url, is_blocked_ip, resolve_public_ips, unwrap_ipv6,
+    validate_url, validate_url_syntax,
 };
 use url::Host;
 
@@ -243,6 +243,12 @@ fn validate_url_syntax_parses_ipv6_literals() {
 // ---------------------------------------------------------------------------
 // Resolution and full URL validation
 // ---------------------------------------------------------------------------
+
+#[test]
+fn dns_resolution_timeout_is_bounded() {
+    assert!(RESOLVE_TIMEOUT >= Duration::from_secs(1));
+    assert!(RESOLVE_TIMEOUT <= Duration::from_secs(30));
+}
 
 #[tokio::test]
 async fn resolve_public_ips_blocks_localhost_and_internal_literals() {

@@ -18,6 +18,8 @@ const ERR_BLOCKED: &str = "Requests to private/internal addresses are not allowe
 
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time spent resolving a hostname before treating it as unresolved.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Unwrap an IPv6 transition address to the IPv4 address it carries, if any.
 ///
@@ -201,8 +203,9 @@ pub async fn resolve_public_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, St
         return Ok(vec![ip]);
     }
 
-    let resolved = tokio::net::lookup_host((literal, port))
+    let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((literal, port)))
         .await
+        .map_err(|_| ERR_RESOLVE.to_string())?
         .map_err(|_| ERR_RESOLVE.to_string())?;
 
     let mut ips = Vec::new();

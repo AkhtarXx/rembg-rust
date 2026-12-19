@@ -11,6 +11,7 @@
 use std::io::Write;
 
 use clap::Args;
+use rembg_core::onnx::MAX_SESSION_REPLICAS;
 use rembg_server::ServerConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -64,6 +65,9 @@ fn parse_session_replicas(raw: &str) -> Result<usize, String> {
         .map_err(|_| "must be a positive integer".to_string())?;
     if value < 1 {
         return Err("must be at least 1".to_string());
+    }
+    if value > MAX_SESSION_REPLICAS {
+        return Err(format!("must be at most {MAX_SESSION_REPLICAS}"));
     }
     Ok(value)
 }
@@ -172,8 +176,16 @@ pub fn run(args: SArgs) -> Result<(), CliFailure> {
     if args.threads.is_some_and(|threads| threads < 1) {
         return Err(CliFailure::new(2, "--threads must be at least 1."));
     }
-    if args.session_replicas.is_some_and(|replicas| replicas < 1) {
-        return Err(CliFailure::new(2, "--session-replicas must be at least 1."));
+    if let Some(replicas) = args.session_replicas {
+        if replicas < 1 {
+            return Err(CliFailure::new(2, "--session-replicas must be at least 1."));
+        }
+        if replicas > MAX_SESSION_REPLICAS {
+            return Err(CliFailure::new(
+                2,
+                format!("--session-replicas must be at most {MAX_SESSION_REPLICAS}."),
+            ));
+        }
     }
 
     init_tracing(&args.log_level);
@@ -362,6 +374,18 @@ mod tests {
     }
 
     #[test]
+    fn session_replicas_must_not_exceed_cap() {
+        let raw = (MAX_SESSION_REPLICAS + 1).to_string();
+        let error = parse_s(&["rembg", "s", "--session-replicas", &raw])
+            .expect_err("session replicas above cap rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let max = MAX_SESSION_REPLICAS.to_string();
+        let args = parse_s(&["rembg", "s", "--session-replicas", &max]).expect("max accepted");
+        assert_eq!(args.session_replicas, Some(MAX_SESSION_REPLICAS));
+    }
+
+    #[test]
     fn server_config_maps_flags() {
         let defaults = server_config(&default_args());
         assert!(!defaults.allow_remote_models);
@@ -429,6 +453,15 @@ mod tests {
         let mut args = default_args();
         args.session_replicas = Some(0);
         let failure = run(args).expect_err("zero session replicas rejected");
+        assert_eq!(failure.code, 2);
+        assert!(failure.message.contains("session-replicas"));
+    }
+
+    #[test]
+    fn run_rejects_excessive_session_replicas_before_starting_server() {
+        let mut args = default_args();
+        args.session_replicas = Some(MAX_SESSION_REPLICAS + 1);
+        let failure = run(args).expect_err("excessive session replicas rejected");
         assert_eq!(failure.code, 2);
         assert!(failure.message.contains("session-replicas"));
     }

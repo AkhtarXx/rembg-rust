@@ -30,6 +30,7 @@ use crate::ssrf::{self, FetchError};
 const MAX_IMAGE_ERROR: &str = "Image exceeds maximum size.";
 const MAX_FORM_FIELDS_ERROR: &str = "Too many multipart form fields.";
 const MAX_FORM_OVERHEAD_ERROR: &str = "Form fields exceed maximum size.";
+const MAX_EXTRAS_SIZE_ERROR: &str = "The extras field exceeds maximum size.";
 const MAX_CLIENT_DETAIL_CHARS: usize = 128;
 
 /// Maximum number of multipart fields accepted in one upload request.
@@ -409,6 +410,7 @@ async fn read_multipart(
 
 /// Parsed and validated request parameters, ready to be used for one
 /// background-removal request.
+#[derive(Debug)]
 struct PreparedRequest {
     model: String,
     session_options: rembg_core::SessionOptions,
@@ -446,6 +448,16 @@ fn query_or_form<'a>(
         .map(String::as_str)
 }
 
+fn checked_extras(raw: Option<&str>) -> Result<Option<&str>, Response> {
+    if raw.is_some_and(|value| value.len() > MAX_EXTRAS_FIELD_BYTES) {
+        return Err(json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            MAX_EXTRAS_SIZE_ERROR,
+        ));
+    }
+    Ok(raw)
+}
+
 fn parse_params(
     state: &AppState,
     query: &HashMap<String, String>,
@@ -480,7 +492,8 @@ fn parse_params(
 
     let bgcolor = parse_bgcolor(query_or_form(query, form, "bgc"))
         .map_err(|error| json_error(StatusCode::BAD_REQUEST, rembg_error_detail(&error)))?;
-    let parsed_extras = parse_extras(query_or_form(query, form, "extras"))
+    let raw_extras = checked_extras(query_or_form(query, form, "extras"))?;
+    let parsed_extras = parse_extras(raw_extras)
         .map_err(|error| json_error(StatusCode::BAD_REQUEST, rembg_error_detail(&error)))?;
 
     let ParsedExtras {
@@ -492,9 +505,9 @@ fn parse_params(
     if session_options.threads.is_none() {
         session_options.threads = state.config.threads;
     }
-    if session_options.session_replicas.is_none() {
-        session_options.session_replicas = state.config.session_replicas;
-    }
+    // Client extras are validated for compatibility but never allowed to
+    // control server resource usage or churn session cache keys.
+    session_options.session_replicas = state.config.session_replicas;
 
     let remove_options = RemoveOptions {
         alpha_matting,
@@ -714,4 +727,77 @@ fn rembg_error_detail(error: &RembgError) -> String {
         _ => "internal server error".to_owned(),
     };
     truncate_client_detail(&detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServerConfig;
+    use rembg_core::onnx::MAX_SESSION_REPLICAS;
+
+    fn test_state(config: ServerConfig) -> AppState {
+        AppState {
+            config: Arc::new(config),
+            cache: Arc::new(crate::SessionCache::new(1)),
+            factory: Arc::new(rembg_core::session::DefaultSessionFactory),
+            allowed_models: Arc::new(vec!["u2net".to_owned()]),
+            default_model: "u2net".to_owned(),
+            in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    #[test]
+    fn extras_size_cap_applies_to_query_and_form_values() {
+        assert_eq!(checked_extras(None).expect("missing extras"), None);
+        let small = r#"{"putalpha":true}"#;
+        assert_eq!(
+            checked_extras(Some(small)).expect("small extras"),
+            Some(small)
+        );
+
+        let at_limit = "x".repeat(MAX_EXTRAS_FIELD_BYTES);
+        let checked = checked_extras(Some(&at_limit)).expect("extras at limit");
+        assert_eq!(checked.map(str::len), Some(MAX_EXTRAS_FIELD_BYTES));
+
+        let oversized = "x".repeat(MAX_EXTRAS_FIELD_BYTES + 1);
+        let response = checked_extras(Some(&oversized)).expect_err("oversized extras rejected");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn parse_params_rejects_oversized_query_extras() {
+        let state = test_state(ServerConfig::default());
+        let mut query = HashMap::new();
+        query.insert("extras".to_owned(), "x".repeat(MAX_EXTRAS_FIELD_BYTES + 1));
+        let response = parse_params(&state, &query, None).expect_err("oversized query extras");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let mut query = HashMap::new();
+        query.insert("extras".to_owned(), r#"{"putalpha":true}"#.to_owned());
+        let prepared = parse_params(&state, &query, None).expect("normal query extras");
+        assert!(prepared.remove_options.putalpha);
+    }
+
+    #[test]
+    fn parse_params_ignores_client_session_replicas() {
+        let state = test_state(ServerConfig {
+            session_replicas: Some(1),
+            ..ServerConfig::default()
+        });
+        let mut query = HashMap::new();
+        query.insert("extras".to_owned(), r#"{"session_replicas":2}"#.to_owned());
+        let prepared = parse_params(&state, &query, None).expect("valid extras");
+        assert_eq!(prepared.session_options.session_replicas, Some(1));
+
+        let state = test_state(ServerConfig::default());
+        let prepared = parse_params(&state, &query, None).expect("valid extras");
+        assert_eq!(prepared.session_options.session_replicas, None);
+
+        query.insert(
+            "extras".to_owned(),
+            format!(r#"{{"session_replicas":{}}}"#, MAX_SESSION_REPLICAS + 1),
+        );
+        let response = parse_params(&state, &query, None).expect_err("above cap rejected");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::error::{RembgError, Result};
+use crate::onnx::MAX_SESSION_REPLICAS;
 use crate::session::{PredictOptions, SessionOptions};
 
 /// Keys that select or configure a session and therefore belong in its cache key.
@@ -28,8 +29,11 @@ pub const PREDICT_EXTRAS: &[&str] = &[
     "putalpha",
 ];
 
-/// Accepted server tuning extras. Kept out of the legacy allowed-list error
+/// Accepted runtime tuning extras. Kept out of the legacy allowed-list error
 /// text so existing callers that assert the historical list remain stable.
+///
+/// The HTTP server accepts this key for compatibility but ignores the client
+/// value in favour of `ServerConfig::session_replicas`.
 const TUNING_EXTRAS: &[&str] = &["session_replicas"];
 
 /// Result of parsing an extras object.
@@ -151,6 +155,11 @@ pub fn parse_extras(raw: Option<&str>) -> Result<ParsedExtras> {
                             "extras.session_replicas must be a positive integer.".into(),
                         )
                     })?;
+                if replicas > MAX_SESSION_REPLICAS {
+                    return Err(RembgError::Extras(format!(
+                        "extras.session_replicas must be between 1 and {MAX_SESSION_REPLICAS}."
+                    )));
+                }
                 parsed.session.session_replicas = Some(replicas);
             }
             "sam_prompt" => {
@@ -210,13 +219,19 @@ mod tests {
         let parsed = parse_extras(Some(r#"{"session_replicas": 2}"#)).expect("parse replicas");
         assert_eq!(parsed.session.session_replicas, Some(2));
 
+        let max = format!(r#"{{"session_replicas": {MAX_SESSION_REPLICAS}}}"#);
+        let parsed = parse_extras(Some(&max)).expect("parse max replicas");
+        assert_eq!(parsed.session.session_replicas, Some(MAX_SESSION_REPLICAS));
+
         for bad in [
-            r#"{"session_replicas": 0}"#,
-            r#"{"session_replicas": -1}"#,
-            r#"{"session_replicas": 1.5}"#,
-            r#"{"session_replicas": "2"}"#,
+            r#"{"session_replicas": 0}"#.to_owned(),
+            r#"{"session_replicas": -1}"#.to_owned(),
+            r#"{"session_replicas": 1.5}"#.to_owned(),
+            r#"{"session_replicas": "2"}"#.to_owned(),
+            format!(r#"{{"session_replicas": {}}}"#, MAX_SESSION_REPLICAS + 1),
+            r#"{"session_replicas": 1000}"#.to_owned(),
         ] {
-            let error = parse_extras(Some(bad)).expect_err("reject invalid replicas");
+            let error = parse_extras(Some(&bad)).expect_err("reject invalid replicas");
             assert!(
                 error.to_string().contains("session_replicas"),
                 "unexpected error for {bad}: {error}"
