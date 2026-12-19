@@ -497,6 +497,7 @@ fn main() {
         timeout: None,
         poll_timeout: None,
         threads: Some(4),
+        session_replicas: None,
     };
 
     let _ = options;

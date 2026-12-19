@@ -446,9 +446,10 @@ impl OrtModel {
 
     /// Load an ONNX model with an explicit replica limit.
     ///
-    /// `None` uses the memory-aware default policy from
-    /// [`default_replica_count`]. Explicit limits are clamped to
-    /// `1..=MAX_SESSION_REPLICAS`.
+    /// `None` resolves through [`resolve_replica_policy`]: one session when
+    /// threads are also unset, otherwise the memory-aware tier from
+    /// [`default_replica_count`] capped by the explicit thread budget. Explicit
+    /// limits are clamped to `1..=MAX_SESSION_REPLICAS`.
     pub fn load_with_replicas(
         path: &Path,
         options: &OrtLoadOptions,
@@ -564,7 +565,8 @@ impl OrtModel {
     }
 
     /// Intra-op thread setting applied to lazily built replica sessions. The
-    /// eagerly loaded initial session uses the caller's/default threads.
+    /// eagerly loaded initial session uses the caller's/default threads, or the
+    /// same reduced budget when a pool is active with threads unset.
     pub fn effective_threads(&self) -> Option<usize> {
         self.spec.options.threads
     }

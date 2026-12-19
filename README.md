@@ -720,7 +720,8 @@ expanded before validation.
   wrapper and any embedded IPv4 address must be public, covering IPv4-mapped
   (`::ffff:0:0/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`), and NAT64
   (`64:ff9b::/96`) addresses. Connections are pinned to the validated IP to
-  prevent DNS rebinding, every redirect is re-validated (up to 5 redirects),
+  prevent DNS rebinding, every redirect is re-validated (up to 4 redirects /
+  5 HTTP requests for URL fetches; model downloads allow up to 5 redirects),
   and the downloaded body is limited to 50 MiB.
 - **Extras allowlist.** Both the CLI and the HTTP API accept only the 13 keys
   listed in [Extras allowlist](#extras-allowlist). Malformed JSON, non-object
@@ -735,8 +736,9 @@ expanded before validation.
   four integers from `0` to `255`; SAM prompts are schema-checked; `sam_model`
   and `vitmatte_model` are allowlisted before they reach a URL or file path.
 - **Upload and memory limits.** `POST /api/remove` streams multipart data with
-  at most 50 MiB of image data, 1 MiB of non-file form overhead, 32 form fields,
-  and a 256 KiB `extras` field; requests over a limit are rejected (`413`).
+  at most 50 MiB of image data, 1 MiB of non-file form overhead, 32 form fields
+  (including `file`), and a 256 KiB `extras` field; size-limit violations return
+  `413` and exceeding the field-count cap returns `400`.
   URL-fetched images and cloud API uploads are limited to 50 MiB and 20 MiB
   (after PNG encoding) respectively. Decoded images are capped at 32,768 px per
   side, 16,000,000 pixels, and 512 MiB before allocation; heavy operations have

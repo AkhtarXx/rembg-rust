@@ -113,7 +113,7 @@ if (-not $SkipBuild) {
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            & cargo build --release -p rembg-cli -p rembg-loadtest --locked
+            & cargo build --release -p rembg-cli -p rembg-loadtest --locked --target-dir $TargetDir
             $buildExitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousErrorActionPreference

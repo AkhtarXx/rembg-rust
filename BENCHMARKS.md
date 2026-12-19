@@ -182,16 +182,17 @@ bit-exact with fp32.
     (bit-exact).
 - **Server concurrency / HTTP path**:
   - `OrtModel` owns a lazy bounded replica pool (cap `MAX_SESSION_REPLICAS = 8`).
-    The automatic policy now keeps **one session** when neither `--threads` nor
-    `--session-replicas` is set, using a direct session-mutex fast path (no
-    condvar/queue overhead, preserving single-request latency and tail
-    behavior). When threads are explicit (`--threads N` or `OMP_NUM_THREADS`),
-    the memory-aware tier (<=32 MiB up to 4, <=250 MiB up to 2, larger 1) is
-    capped so `threads * replicas <= available_parallelism`; explicit
-    `--session-replicas` is clamped to `1..=8`. Slot handoff is FIFO via
-    per-waiter channels (no `notify_all` thundering herd or barging), loading
-    is RAII-guarded, and total intra-op threads stay bounded near the CPU
-    count when a pool is active.
+    The automatic policy now keeps **one session** when neither an explicit
+    thread count (`--threads N` or `OMP_NUM_THREADS`) nor `--session-replicas`
+    is set, using a direct session-mutex fast path (no condvar/queue overhead,
+    preserving single-request latency and tail behavior). When threads are
+    explicit, the memory-aware tier (<=32 MiB up to 4, <=250 MiB up to 2, larger
+    1) is capped so `threads * replicas <= available_parallelism` (with a
+    minimum of one replica when `threads > CPU`); explicit `--session-replicas`
+    is clamped to `1..=8` and is honored as an explicit user override. Slot
+    handoff is FIFO via per-waiter channels (no `notify_all` thundering herd or
+    barging), loading is RAII-guarded, and total intra-op threads stay bounded
+    near the CPU count when the automatic pool is active.
   - Measured `u2netp` concurrency 4 with `--threads 2` (host under load):
     1 replica **0.836 req/s** p50 4635 ms vs auto pool **1.744 req/s** p50
     1691 ms (~2.1x throughput, ~2.7x lower p50); an earlier lighter-load run
@@ -229,8 +230,9 @@ bit-exact with fp32.
   The round-3 tiny-model runs were measured while other host processes held
   CPU load at 68-96%, so absolute throughput/latency are not directly
   comparable to earlier idle-host runs; structurally, the default fast path
-  removes the round-2 pool's condvar wakeup tail regression (which measured
-  p95/p99 2-3.5x worse even with one replica). The 5,000-request runs and the
+  removes the round-2 pool's condvar wakeup tail regression (round-2
+  single-replica runs measured p99 513-589 ms vs pre-pool 167.8 ms; the final
+  expert re-run measured 148-201 ms p99, matching/beating pre-pool). The 5,000-request runs and the
   historical 500,000-request pre-fix soak are **not directly comparable**
   (different request counts, times, and code revisions). Every 200 response is
   checked for the 8-byte PNG signature only (not a full PNG decode). This

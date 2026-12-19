@@ -58,7 +58,8 @@ running server over HTTP.
 2. **Select session.** `new_session(model, &SessionOptions)` resolves the model
    registry entry, downloads missing files with checksum verification, and
    constructs the session. `SessionOptions` carries model path, execution
-   providers, SAM settings, remote credentials/model/timeouts, and thread count.
+   providers, SAM settings, remote credentials/model/timeouts, thread count, and
+   the optional `session_replicas` cap (1..=8).
 3. **Predict masks.** `Session::predict` returns one or more 8-bit masks
    (`GrayImage`) at the input image dimensions. Most models run a fixed-size
    normalized tensor and resize the mask back; SAM accepts point/rectangle
