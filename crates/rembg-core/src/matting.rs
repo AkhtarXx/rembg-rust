@@ -36,6 +36,19 @@ const MAX_SPARSE_BYTES: usize = 512 * 1024 * 1024;
 /// 25-entry `f64` stencil (200), worst-case 25-entry CSR row (300 + 4), RHS
 /// and bookkeeping (28), ICHOL scratch arrays (64) and CG vectors (40).
 const ESTIMATED_BYTES_PER_UNKNOWN: usize = 636;
+/// Maximum image pixel count accepted by closed-form alpha matting.
+///
+/// Covers 4000x3000 (12M) and rejects larger frames before allocating the
+/// full-image `f64` color buffer (~24 bytes/pixel) and mask/index arrays.
+pub(crate) const MAX_MATTING_PIXELS: u64 = 12_000_000;
+/// Maximum image pixel count accepted by multilevel foreground estimation.
+pub(crate) const MAX_FOREGROUND_PIXELS: u64 = 12_000_000;
+/// Conservative per-pixel working-set estimate for multilevel foreground
+/// estimation: input image and alpha (16 B), current-level image/alpha/f/b
+/// buffers (40 B) and previous-level f/b buffers (~6 B).
+const ESTIMATED_FOREGROUND_BYTES_PER_PIXEL: u64 = 64;
+/// Maximum estimated working-set bytes for foreground estimation.
+const MAX_FOREGROUND_BYTES: u64 = 768 * 1024 * 1024;
 /// Maximum unknown-pixel count for the matrix-free Jacobi fallback after every
 /// ICHOL shift fails. Larger systems return a matting error so callers can use
 /// the decontaminated cutout fallback instead of an unbounded Jacobi solve.
@@ -848,6 +861,69 @@ const STENCIL_STRIDE: usize = 25;
 /// Slot index of the center `(dy, dx) = (0, 0)` in a 5x5 stencil.
 const STENCIL_DIAGONAL: usize = 12;
 
+/// Check the full-image pixel budget for closed-form alpha matting.
+fn check_matting_pixel_budget_with_limit(width: u32, height: u32, limit: u64) -> Result<usize> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| RembgError::Matting("matting image dimensions overflow".into()))?;
+    if pixels > limit {
+        return Err(RembgError::Matting(format!(
+            "matting problem too large: {pixels} pixels exceed the {limit} pixel limit"
+        )));
+    }
+    usize::try_from(pixels)
+        .map_err(|_| RembgError::Matting("matting image dimensions overflow".into()))
+}
+
+/// Check the full-image pixel budget for closed-form alpha matting.
+pub(crate) fn ensure_matting_pixel_budget(width: u32, height: u32) -> Result<usize> {
+    check_matting_pixel_budget_with_limit(width, height, MAX_MATTING_PIXELS)
+}
+
+/// Check the pixel and estimated working-set budgets for foreground
+/// estimation with explicit limits, shared with unit tests.
+fn check_foreground_budget_with_limits(
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+    bytes_per_pixel: u64,
+    max_bytes: u64,
+) -> Result<usize> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| RembgError::Matting("foreground estimation dimensions overflow".into()))?;
+    if pixels > max_pixels {
+        return Err(RembgError::Matting(format!(
+            "foreground estimation too large: {pixels} pixels exceed the {max_pixels} pixel limit"
+        )));
+    }
+    let estimated_bytes = pixels
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| RembgError::Matting("foreground estimation size overflow".into()))?;
+    if estimated_bytes > max_bytes {
+        return Err(RembgError::Matting(format!(
+            "foreground estimation too large: {pixels} pixels need about {} MiB \
+             (limit {} MiB)",
+            estimated_bytes.div_ceil(1024 * 1024),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    usize::try_from(pixels)
+        .map_err(|_| RembgError::Matting("foreground estimation dimensions overflow".into()))
+}
+
+/// Check the pixel and estimated working-set budgets for foreground
+/// estimation.
+pub(crate) fn ensure_foreground_budget(width: u32, height: u32) -> Result<usize> {
+    check_foreground_budget_with_limits(
+        width,
+        height,
+        MAX_FOREGROUND_PIXELS,
+        ESTIMATED_FOREGROUND_BYTES_PER_PIXEL,
+        MAX_FOREGROUND_BYTES,
+    )
+}
+
 /// Check the sparse-system working-set budget for an unknown-pixel count.
 fn check_sparse_budget(unknown_count: usize) -> Result<()> {
     check_sparse_budget_with_limit(unknown_count, MAX_SPARSE_BYTES)
@@ -1057,12 +1133,12 @@ pub fn estimate_alpha_cf(image: &RgbImage, trimap: &GrayImage) -> Result<Vec<f32
         )));
     }
 
-    let width = width_u32 as usize;
-    let height = height_u32 as usize;
-    let n = width * height;
+    let n = ensure_matting_pixel_budget(width_u32, height_u32)?;
     if n == 0 {
         return Ok(Vec::new());
     }
+    let width = width_u32 as usize;
+    let height = height_u32 as usize;
 
     // Count trimap regions before allocating solver buffers so invalid or
     // oversized trimaps fail cheaply.
@@ -1270,17 +1346,27 @@ fn resize_nearest_scalar(
 ///
 /// `image` is 8-bit RGB and `alpha` holds normalized coverage values in
 /// `[0, 1]`. Returns normalized RGB foreground colors in `[0, 1]`.
+///
+/// Images exceeding the foreground estimation pixel/memory budget return an
+/// empty vector. Pipeline callers should use the checked internal path (via
+/// cutouts and [`crate::remove::remove_image`]) to receive a budget error.
 pub fn estimate_foreground_ml(image: &RgbImage, alpha: &[f32]) -> Vec<[f32; 3]> {
+    try_estimate_foreground_ml(image, alpha).unwrap_or_default()
+}
+
+/// Checked variant of [`estimate_foreground_ml`] that enforces the pixel and
+/// estimated working-set budgets and reports them as [`RembgError::Matting`].
+pub(crate) fn try_estimate_foreground_ml(image: &RgbImage, alpha: &[f32]) -> Result<Vec<[f32; 3]>> {
     let (width_u32, height_u32) = image.dimensions();
-    let width0 = width_u32 as usize;
-    let height0 = height_u32 as usize;
-    let n = width0 * height0;
+    let n = ensure_foreground_budget(width_u32, height_u32)?;
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if alpha.len() != n {
-        return vec![[0.0_f32; 3]; n];
+        return Ok(vec![[0.0_f32; 3]; n]);
     }
+    let width0 = width_u32 as usize;
+    let height0 = height_u32 as usize;
 
     let input_image: Vec<[f32; 3]> = image
         .pixels()
@@ -1414,7 +1500,7 @@ pub fn estimate_foreground_ml(image: &RgbImage, alpha: &[f32]) -> Vec<[f32; 3]> 
         h_prev = h;
     }
 
-    f_prev
+    Ok(f_prev)
 }
 
 #[cfg(test)]
@@ -1984,5 +2070,46 @@ mod tests {
         ));
         let mut workspace = IcholWorkspace::new(matrix.n, 4);
         assert!(workspace.attempt(&matrix, 0.0, 3).is_ok());
+    }
+
+    #[test]
+    fn matting_pixel_budget_accepts_4000x3000_and_rejects_larger() {
+        assert_eq!(
+            ensure_matting_pixel_budget(4000, 3000).expect("4000x3000 within budget"),
+            12_000_000
+        );
+        assert!(ensure_matting_pixel_budget(3840, 2160).is_ok());
+        for (width, height) in [(4000u32, 3001u32), (4000, 4000), (8000, 8000)] {
+            let err = ensure_matting_pixel_budget(width, height).expect_err("over budget");
+            assert!(matches!(err, RembgError::Matting(_)), "{err:?}");
+            assert!(err.to_string().contains("too large"), "{err}");
+        }
+        // Explicit limit helper boundary.
+        assert!(check_matting_pixel_budget_with_limit(10, 10, 100).is_ok());
+        assert!(check_matting_pixel_budget_with_limit(10, 11, 100).is_err());
+    }
+
+    #[test]
+    fn foreground_budget_accepts_4000x3000_and_enforces_pixel_and_byte_limits() {
+        assert_eq!(
+            ensure_foreground_budget(4000, 3000).expect("4000x3000 within budget"),
+            12_000_000
+        );
+        assert!(ensure_foreground_budget(3840, 2160).is_ok());
+        let err = ensure_foreground_budget(4000, 3001).expect_err("pixel budget exceeded");
+        assert!(matches!(err, RembgError::Matting(_)), "{err:?}");
+        assert!(err.to_string().contains("pixel limit"), "{err}");
+
+        // Explicit limits exercise the byte estimate without large allocations.
+        assert!(check_foreground_budget_with_limits(10, 10, 100, 64, 6_400).is_ok());
+        let err = check_foreground_budget_with_limits(10, 10, 100, 64, 6_399)
+            .expect_err("byte budget exceeded");
+        assert!(matches!(err, RembgError::Matting(_)), "{err:?}");
+        assert!(err.to_string().contains("MiB"), "{err}");
+
+        let err = check_foreground_budget_with_limits(11, 10, 100, 64, 1_000_000)
+            .expect_err("pixel budget exceeded");
+        assert!(matches!(err, RembgError::Matting(_)), "{err:?}");
+        assert!(err.to_string().contains("pixel limit"), "{err}");
     }
 }

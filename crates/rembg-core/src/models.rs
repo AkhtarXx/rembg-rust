@@ -1,6 +1,6 @@
 //! Model registry, local ONNX sessions and session construction.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use image::{DynamicImage, GrayImage, Luma};
 
 use crate::download::HashAlgorithm;
 use crate::error::{RembgError, Result};
-use crate::image_ops::{resize_mask_lanczos, resize_mask_nearest, resize_rgb};
+use crate::image_ops::{ensure_pixel_budget, resize_mask_lanczos, resize_mask_nearest, resize_rgb};
 use crate::onnx::{OrtLoadOptions, OrtModel};
 use crate::session::{BoxSession, Mask, PredictOptions, Session, SessionOptions};
 
@@ -19,6 +19,15 @@ const IMAGENET_MEAN: [f64; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f64; 3] = [0.229, 0.224, 0.225];
 const HALF_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 const UNIT_STD: [f64; 3] = [1.0, 1.0, 1.0];
+/// Maximum target image pixel count for cloth segmentation.
+///
+/// Cloth segmentation materializes up to three full-size masks and the
+/// removal pipeline builds a full RGBA cutout for each plus a stacked canvas.
+/// Bounding the target at 12M pixels (covering 4000x3000) keeps those
+/// allocations bounded while the decode cap already limits input frames.
+const MAX_CLOTH_SEG_PIXELS: u64 = 12_000_000;
+/// Maximum bytes read from an fp16 conversion checksum sidecar.
+const FP16_CHECKSUM_SIDECAR_MAX_BYTES: u64 = 4096;
 
 /// All registered model names, in the same order as the Python registry.
 pub const MODEL_NAMES: &[&str] = &[
@@ -489,22 +498,42 @@ fn write_fp16_checksum_sidecar(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether `target` exists, is non-empty, and matches its `.sha256` sidecar.
+/// Whether `target` exists as a regular non-empty file (not a symlink) and
+/// matches its regular `.sha256` sidecar.
 fn fp16_sidecar_matches(target: &Path) -> Result<bool> {
-    let metadata = match std::fs::metadata(target) {
+    let metadata = match std::fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(RembgError::Io(error)),
     };
-    if !metadata.is_file() || metadata.len() == 0 {
+    if !metadata.file_type().is_file() || metadata.len() == 0 {
         return Ok(false);
     }
     let sidecar = fp16_checksum_path(target);
-    let expected = match std::fs::read_to_string(&sidecar) {
-        Ok(text) => text.trim().to_ascii_lowercase(),
+    let sidecar_metadata = match std::fs::symlink_metadata(&sidecar) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(RembgError::Io(error)),
     };
+    if !sidecar_metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let sidecar_file = match std::fs::File::open(&sidecar) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(RembgError::Io(error)),
+    };
+    let mut bytes = Vec::new();
+    sidecar_file
+        .take(FP16_CHECKSUM_SIDECAR_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FP16_CHECKSUM_SIDECAR_MAX_BYTES {
+        return Ok(false);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(false);
+    };
+    let expected = text.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(false);
     }
@@ -522,8 +551,8 @@ fn ensure_fp16_converted(source: &Path, target: &Path, verify_sidecar: bool) -> 
         if fp16_sidecar_matches(target)? {
             return Ok(());
         }
-    } else if std::fs::metadata(target)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    } else if std::fs::symlink_metadata(target)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
     {
         return Ok(());
     }
@@ -756,6 +785,12 @@ fn cloth_seg_masks(
     target_h: u32,
     predict: &PredictOptions,
 ) -> Result<Vec<Mask>> {
+    ensure_pixel_budget(
+        target_w,
+        target_h,
+        MAX_CLOTH_SEG_PIXELS,
+        "cloth segmentation target image",
+    )?;
     if output.is_empty() || !output.len().is_multiple_of(4) {
         return Err(RembgError::InvalidInput(format!(
             "cloth segmentation output has {} values, expected 4 channels",
@@ -990,5 +1025,65 @@ mod tests {
             b"existing"
         );
         assert!(!fp16_checksum_path(&disabled_target).exists());
+    }
+
+    #[test]
+    fn cloth_seg_pixel_budget_boundary() {
+        assert!(ensure_pixel_budget(4000, 3000, MAX_CLOTH_SEG_PIXELS, "cloth").is_ok());
+        let err = ensure_pixel_budget(4000, 3001, MAX_CLOTH_SEG_PIXELS, "cloth")
+            .expect_err("over cloth budget");
+        assert!(matches!(err, RembgError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("exceeding the limit"), "{err}");
+    }
+
+    #[test]
+    fn fp16_sidecar_rejects_oversized_and_symlinked_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("converted.onnx");
+        std::fs::copy(fp16_fixture(), &target).expect("copy fixture");
+        let digest = crate::download::file_hash(&target, HashAlgorithm::Sha256)
+            .expect("hash converted target");
+        let sidecar = fp16_checksum_path(&target);
+        std::fs::write(&sidecar, format!("{digest}\n")).expect("write sidecar");
+        assert!(fp16_sidecar_matches(&target).expect("valid sidecar matches"));
+
+        // Valid digest padded beyond the sidecar read cap is rejected.
+        std::fs::write(&sidecar, format!("{digest}{}", " ".repeat(5000)))
+            .expect("write oversized sidecar");
+        assert!(!fp16_sidecar_matches(&target).expect("oversized sidecar rejected"));
+        std::fs::write(&sidecar, format!("{digest}\n")).expect("restore sidecar");
+        assert!(fp16_sidecar_matches(&target).expect("restored sidecar matches"));
+
+        // Symlinked target is rejected even with matching sidecar contents.
+        let link_target = dir.path().join("link-target.onnx");
+        if symlink_file(&target, &link_target).is_ok() {
+            std::fs::write(fp16_checksum_path(&link_target), format!("{digest}\n"))
+                .expect("write link target sidecar");
+            assert!(
+                !fp16_sidecar_matches(&link_target).expect("symlink target rejected"),
+                "symlinked fp16 target must not be reused"
+            );
+        }
+
+        // Symlinked sidecar is rejected.
+        let real_sidecar = dir.path().join("real.sha256");
+        std::fs::write(&real_sidecar, format!("{digest}\n")).expect("write real sidecar");
+        std::fs::remove_file(&sidecar).expect("remove original sidecar");
+        if symlink_file(&real_sidecar, &sidecar).is_ok() {
+            assert!(
+                !fp16_sidecar_matches(&target).expect("symlink sidecar rejected"),
+                "symlinked fp16 checksum sidecar must not be trusted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(original, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(original, link)
     }
 }

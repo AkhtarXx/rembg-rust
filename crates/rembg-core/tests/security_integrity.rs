@@ -1,7 +1,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rembg_core::sam::{download_models, sidecar_checksum_path, verify_sidecar_checksum};
+use std::path::Path;
+
+use rembg_core::sam::{
+    download_models, sidecar_checksum_path, verify_sidecar_checksum, write_sidecar_checksum,
+};
 use rembg_core::session::SessionOptions;
+
+#[cfg(unix)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(original, link)
+}
 
 #[test]
 fn vit_h_sidecar_is_reassembled_from_present_parts_when_missing() {
@@ -49,4 +63,38 @@ fn vit_h_sidecar_is_reassembled_from_present_parts_when_missing() {
             }
         },
     );
+}
+
+#[test]
+fn sidecar_checksum_rejects_symlinked_sidecar_and_metadata() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let sidecar = temp.path().join("sam_vit_h_4b8939.encoder_data.bin");
+    let checksum = sidecar_checksum_path(&sidecar);
+    std::fs::write(&sidecar, b"sidecar payload").expect("write sidecar");
+    write_sidecar_checksum(&sidecar, &checksum).expect("write checksum");
+    assert!(verify_sidecar_checksum(&sidecar, &checksum));
+
+    let linked_sidecar = temp.path().join("linked.bin");
+    if symlink_file(&sidecar, &linked_sidecar).is_ok() {
+        let linked_checksum = sidecar_checksum_path(&linked_sidecar);
+        std::fs::write(
+            &linked_checksum,
+            std::fs::read(&checksum).expect("read checksum"),
+        )
+        .expect("write linked checksum");
+        assert!(
+            !verify_sidecar_checksum(&linked_sidecar, &linked_checksum),
+            "symlinked sidecar must be rejected"
+        );
+    }
+
+    let other_sidecar = temp.path().join("other.bin");
+    std::fs::write(&other_sidecar, b"sidecar payload").expect("write other sidecar");
+    let linked_checksum = sidecar_checksum_path(&other_sidecar);
+    if symlink_file(&checksum, &linked_checksum).is_ok() {
+        assert!(
+            !verify_sidecar_checksum(&other_sidecar, &linked_checksum),
+            "symlinked checksum metadata must be rejected"
+        );
+    }
 }

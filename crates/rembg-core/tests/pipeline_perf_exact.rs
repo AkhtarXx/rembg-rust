@@ -479,7 +479,7 @@ fn decontaminate_cutout_matches_reference_formula() {
         }])
     });
     assert_eq!(
-        decontaminate_cutout(&image, &mask),
+        decontaminate_cutout(&image, &mask).expect("decontaminate"),
         ref_decontaminate_cutout(&image, &mask)
     );
 
@@ -492,18 +492,18 @@ fn decontaminate_cutout_matches_reference_formula() {
         ])
     }));
     assert_eq!(
-        decontaminate_cutout(&rgba_image, &mask),
+        decontaminate_cutout(&rgba_image, &mask).expect("decontaminate"),
         ref_decontaminate_cutout(&rgba_image, &mask)
     );
 
     let small_mask = GrayImage::from_fn(2, 2, |x, y| Luma([((x * 80 + y * 60) % 256) as u8]));
     assert_eq!(
-        decontaminate_cutout(&image, &small_mask),
+        decontaminate_cutout(&image, &small_mask).expect("decontaminate"),
         ref_decontaminate_cutout(&image, &small_mask)
     );
     let empty_mask = GrayImage::new(0, 0);
     assert_eq!(
-        decontaminate_cutout(&image, &empty_mask),
+        decontaminate_cutout(&image, &empty_mask).expect("decontaminate"),
         ref_decontaminate_cutout(&image, &empty_mask)
     );
 }

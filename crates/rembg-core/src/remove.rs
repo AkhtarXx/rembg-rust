@@ -37,7 +37,7 @@ pub fn remove_image(
             image_ops::resize_mask_lanczos(&mask, model_w, model_h)
         };
         let mask = if options.post_process_mask {
-            postprocess::post_process_mask(&mask)
+            postprocess::try_post_process_mask(&mask)?
         } else {
             mask
         };
@@ -56,7 +56,7 @@ pub fn remove_image(
             if options.putalpha {
                 DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &refined))
             } else {
-                DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &refined))
+                DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &refined)?)
             }
         } else if options.alpha_matting {
             match cutout::alpha_matting_cutout(
@@ -75,14 +75,14 @@ pub fn remove_image(
                     if options.putalpha {
                         DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
                     } else {
-                        DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask))
+                        DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask)?)
                     }
                 }
             }
         } else if options.putalpha {
             DynamicImage::ImageRgba8(cutout::putalpha_cutout(model_img, &mask))
         } else if options.decontaminate {
-            DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask))
+            DynamicImage::ImageRgba8(cutout::decontaminate_cutout(model_img, &mask)?)
         } else {
             DynamicImage::ImageRgba8(cutout::naive_cutout(model_img, &mask))
         };
