@@ -136,7 +136,11 @@ The script:
    `0` only when the run passed.
 
 The measured 500,000-request run in [BENCHMARKS.md](../BENCHMARKS.md) was
-invoked with `-Requests 500000`; the script default remains 1,000,000.
+invoked with `-Requests 500000`; the script default remains 1,000,000. The
+script scopes `$ErrorActionPreference` around native `cargo` and
+`rembg-loadtest` invocations and checks `$LASTEXITCODE` explicitly, so stderr
+progress output can be redirected with `2>&1` under Windows PowerShell 5.1
+without terminating the run.
 
 Useful parameters:
 

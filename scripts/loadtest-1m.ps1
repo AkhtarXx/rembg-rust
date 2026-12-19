@@ -106,9 +106,20 @@ if (-not $SkipBuild) {
     Write-Host "[loadtest] Building release binaries (rembg-cli, rembg-loadtest)..."
     Push-Location -Path $repoRoot
     try {
-        & cargo build --release -p rembg-cli -p rembg-loadtest --locked
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build failed with exit code $LASTEXITCODE."
+        # Native tools write progress to stderr. Under Windows PowerShell 5.1,
+        # redirected stderr becomes an error record that terminates the script
+        # when $ErrorActionPreference is Stop, so scope Continue around the
+        # native invocation and check the exit code explicitly.
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & cargo build --release -p rembg-cli -p rembg-loadtest --locked
+            $buildExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($buildExitCode -ne 0) {
+            throw "cargo build failed with exit code $buildExitCode."
         }
     } finally {
         Pop-Location
@@ -236,8 +247,17 @@ try {
 
     Write-Host ("[loadtest] Running {0:N0} real HTTP requests with concurrency {1} against {2}" -f $Requests, $Concurrency, $endpoint)
     Write-Host "[loadtest] Expected runtime depends on CPU and concurrency. The tiny model still runs real image decode, ONNX inference, and PNG encode work, so 1,000,000 requests typically takes minutes to tens of minutes."
-    & $loadtestExe @loadtestArgs
-    $loadtestExit = $LASTEXITCODE
+    # rembg-loadtest writes progress and status to stderr; keep stderr output
+    # from becoming a terminating error when the caller redirects 2>&1 under
+    # Windows PowerShell 5.1, and check the native exit code explicitly.
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $loadtestExe @loadtestArgs
+        $loadtestExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
 
     $serverAlive = -not $serverProcess.HasExited
     if (-not $serverAlive) {

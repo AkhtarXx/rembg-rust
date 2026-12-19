@@ -58,7 +58,8 @@ options.
   into `$REMBG_HOME/models/`. Large models need several gigabytes of free disk
   space; for example, `bria-rmbg` is about 1.02 GB and `ben3` is about 434 MB.
 - GPU builds need a CUDA/cuDNN runtime compatible with ONNX Runtime; see
-  [Docker](#docker) and the NVIDIA Dockerfile.
+  [Docker](#docker) and the NVIDIA Dockerfile. ROCm builds require a custom
+  ROCm-enabled ONNX Runtime build (see [Installation](#installation)).
 - Supported input image formats are PNG, JPEG, GIF, WebP, BMP, TIFF, TGA, PNM,
   ICO, and QOI. Output is always PNG. TGA has no magic signature, so
   `remove_bytes` and the HTTP API cannot detect it by content; the batch `p`
@@ -93,7 +94,11 @@ cargo build --release -p rembg-cli --features cuda --locked
 ```
 
 `rembg-core` also exposes `rocm`, `directml`, and `openvino` features for the
-corresponding ONNX Runtime execution providers.
+corresponding ONNX Runtime execution providers. The default `ort-sys` prebuilt
+ONNX Runtime archive does not include ROCm, so `--features rocm` requires a
+custom ROCm-enabled ONNX Runtime build supplied through `ORT_LIB_PATH` /
+`ORT_LIB_LOCATION` (or built from source). `directml` is available on Windows;
+`cuda` and `openvino` depend on matching ONNX Runtime and system libraries.
 
 ## Quick start
 
@@ -591,7 +596,7 @@ All 24 registered model names are listed below. Release assets are hosted under
 | `u2net_human_seg` | [u2net_human_seg.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx) | Human segmentation | [xuebinqin/U-2-Net](https://github.com/xuebinqin/U-2-Net); check upstream license |
 | `u2net` | [u2net.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx) | General use cases | [xuebinqin/U-2-Net](https://github.com/xuebinqin/U-2-Net); check upstream license |
 | `u2netp` | [u2netp.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx) | Lightweight version of u2net | [xuebinqin/U-2-Net](https://github.com/xuebinqin/U-2-Net); check upstream license |
-| `bria-rmbg` | [bria-rmbg-2.0.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/bria-rmbg-2.0.onnx) | **Default.** State-of-the-art background removal by BRIA AI. About 1.02 GB and runs at 1024x1024, so it is slower than u2net; pass `-m u2net` for a smaller, faster model with blockier edges. RMBG-2.0 is released under a [BRIA license](https://huggingface.co/briaai/RMBG-2.0) that requires a paid agreement for commercial use | [briaai/RMBG-2.0](https://huggingface.co/briaai/RMBG-2.0); BRIA license, paid agreement required for commercial use |
+| `bria-rmbg` | [bria-rmbg-2.0.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/bria-rmbg-2.0.onnx) | **Default.** BRIA AI's state-of-the-art RMBG-2.0 background-removal model. About 1.02 GB and runs at 1024x1024, so it is slower than u2net; pass `-m u2net` for a smaller, faster model with blockier edges. RMBG-2.0 is released under a [BRIA license](https://huggingface.co/briaai/RMBG-2.0) that requires a paid agreement for commercial use | [briaai/RMBG-2.0](https://huggingface.co/briaai/RMBG-2.0); BRIA license, paid agreement required for commercial use |
 | `ben3` | [ben3.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/ben3.onnx) | Prama LLC's open BEN3 foreground mask generator (MIT), mirrored from the [FP32 ONNX export by Crealika](https://huggingface.co/Crealika/BEN3-ONNX/tree/39eec8b229faabf547c4952993288dcf81dc3309). Runs at 1024x1024 (~434 MB), faster and lighter than birefnet-general. Its weights include Meta's DINOv3 encoder, so they are also subject to the [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/LICENSE.md) (no military, nuclear, espionage or weapons use; redistribution must include that license) | [PramaLLC/BEN3](https://github.com/PramaLLC/BEN3); MIT plus DINOv3 License terms |
 | `ben_custom` | None; requires `model_path` | Custom BEN-architecture model, 1024x1024 with mean 0.5 and std 1.0 | You supply the weights; check their license |
 | `withoutbg` | [API](https://api.withoutbg.com/v1.0/alpha-channel) / [website](https://withoutbg.com/) | Cloud API backend; no local model. Requires `WITHOUTBG_API_KEY` or `api_key`; maximum upload is 20 MB after PNG encoding; images are sent to withoutBG's servers. [Get 50 free credits with signup](https://withoutbg.com/signup?ref=rembg&utm_medium=readme&utm_content=models) | Subject to withoutBG's terms of service |
@@ -853,11 +858,13 @@ cargo test --workspace --all-targets --locked
 ```
 
 The suite includes unit tests and integration tests that build and run real
-tiny ONNX models through ONNX Runtime, so the inference path is exercised
-without downloading the multi-gigabyte production checkpoints. Tests isolate
-environment variables and temporary model directories. See
-[BENCHMARKS.md](BENCHMARKS.md) for real-model parity, 500k-request load test and
-container benchmark results.
+tiny ONNX models through ONNX Runtime, Pillow-generated resize golden cases,
+pymatting matting goldens, and structural ONNX FP16 converter tests, so the
+inference path is exercised without downloading the multi-gigabyte production
+checkpoints. Tests isolate environment variables and temporary model
+directories. See [BENCHMARKS.md](BENCHMARKS.md) for committed golden-test
+scope, offline real-model parity, resize/matting measurements, and historical
+load-test and container benchmark results (raw reports are not committed).
 
 Run formatting and lint checks locally:
 
@@ -881,20 +888,25 @@ short:
    [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) for the exact command line,
    tuning, and reporting instructions).
 
-A real 500,000-request tiny-model stability soak with real ONNX inference has
-been executed (500,000/500,000 successes, 0 failures, 358.9 req/s); see
-[BENCHMARKS.md](BENCHMARKS.md) for the full results, container comparison and
-reproduction notes. It verifies HTTP/pipeline stability rather than production
-model throughput. A 1,000,000-request run uses the same script with its default
-parameters and has not been run yet.
+A historical pre-fix 500,000-request tiny-model stability soak with real ONNX
+inference (500,000/500,000 successes, 0 failures, 358.9 req/s) and a post-fix
+5,000-request run (5,000/5,000 successes, 0 failures) are documented in
+[BENCHMARKS.md](BENCHMARKS.md); the two runs are not directly comparable. Raw
+reports are not committed. These runs verify HTTP/pipeline stability rather
+than production model throughput. A 1,000,000-request run uses the same script
+with its default parameters and has not been run yet.
 
 ### Continuous integration
 
 The Rust CI workflow is `.github/workflows/ci.yml`. It runs formatting,
 Clippy (warnings denied for library and binary targets), an MSRV check on Rust
-1.92.0, the test matrix on Ubuntu, Windows, and macOS 14 (arm64), a release
-build, and a Docker build with a CLI `rembg --version` smoke test plus an HTTP
-API smoke test using the checked-in tiny ONNX model.
+1.92.0, the test matrix on Ubuntu, Windows, and macOS 15 (arm64), a Windows
+DirectML feature compile check, a RustSec security audit, a real-model
+`u2netp` parity job, a release build, and a Docker build with a CLI
+`rembg --version` smoke test plus an HTTP API smoke test using the checked-in
+tiny ONNX model. Tagged releases are built by `.github/workflows/release.yml`
+for Linux, Windows, and macOS arm64 with SHA-256 checksums and an SPDX JSON
+SBOM; artifact signing/provenance is not configured yet.
 
 ## Project structure
 
@@ -949,8 +961,11 @@ Rust implementation keeps the observable contracts of the Python tool:
 - **Matting.** Closed-form alpha matting, multilevel foreground estimation,
   mask post-processing, ViTMatte refinement, and SAM prompting are implemented
   natively in Rust without NumPy, SciPy, pymatting, or Pillow. Resampling and
-  luma conversion match Pillow's fixed-point math; measured `u2netp` parity is
-  within 1/255 per channel (JPEG decoder differences), while other models and
+  luma conversion match Pillow's fixed-point math; input normalization uses
+  Python's f64 literals and 16-bit inputs use their high byte like Python.
+  Measured `u2netp` parity is within 1/255 per channel; residual differences
+  are attributed to decoder/JPEG differences (`zune-jpeg` vs Pillow's
+  `libjpeg-turbo`) and are not solely a JPEG effect, while other models and
   execution providers may still differ slightly.
 - **FP16 conversion.** `birefnet-general-fp16` converts the float32 model to
   float16 on first use with the pure-Rust ONNX converter, so the Python

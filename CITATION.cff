@@ -1,19 +1,17 @@
 cff-version: 1.2.0
-title: rembg
-message: Rembg is a tool to remove images background
+title: rembg (Rust port)
+message: Rembg is a tool to remove image backgrounds; this repository is a Rust port of the original Python rembg project.
 type: software
 authors:
   - given-names: Daniel
     family-names: Gatis
     email: danielgatis@gmail.com
+  - name: Rust port contributors
 identifiers:
   - type: url
-    value: 'https://github.com/danielgatis'
-repository-code: 'https://github.com/danielgatis/rembg'
-url: 'https://github.com/danielgatis/rembg'
-abstract: Rembg is a tool to remove images background.
+    value: 'https://github.com/AkhtarXx/rembg-rust'
+repository-code: 'https://github.com/AkhtarXx/rembg-rust'
+url: 'https://github.com/AkhtarXx/rembg-rust'
+abstract: Rembg is a tool to remove image backgrounds. This repository is a Rust port of the original Python rembg project by Daniel Gatis.
 license: MIT
-commit: 9079508935ae55d6eefa0fd75f870599640e8593
-version: 2.0.66
-date-released: '2025-02-21'
-
+version: 0.1.0

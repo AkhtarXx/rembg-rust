@@ -51,10 +51,13 @@ cargo test --workspace --all-targets --locked
 ```
 
 The tests include unit tests and integration tests that build and run tiny real
-ONNX models through ONNX Runtime. They do not download the multi-gigabyte
-production checkpoints. Tests that touch environment variables or model
-directories use temporary directories; keep new tests isolated in the same way
-and do not depend on files in a developer's home directory.
+ONNX models through ONNX Runtime, Pillow-generated resize golden cases,
+pymatting matting goldens, and structural ONNX FP16 converter tests. They do
+not download the multi-gigabyte production checkpoints, and the Rust tests do
+not invoke Python; Python-generated fixtures are checked in as data. Tests that
+touch environment variables or model directories use temporary directories;
+keep new tests isolated in the same way and do not depend on files in a
+developer's home directory.
 
 For load testing and the 1,000,000-request procedure, see
 [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md). Do not claim a load test passed
@@ -97,6 +100,10 @@ and keep the checksum verification path intact.
 ## CI
 
 `.github/workflows/ci.yml` runs formatting, Clippy, an MSRV check on Rust
-1.92.0, tests on Ubuntu, Windows, and macOS 14 (arm64), a release build, and a
-Docker build with a CLI `rembg --version` smoke test plus an HTTP API smoke
-test against the checked-in tiny ONNX model.
+1.92.0, tests on Ubuntu, Windows, and macOS 15 (arm64), a Windows DirectML
+feature compile check, a RustSec security audit, a real-model `u2netp` parity
+job, a release build, and a Docker build with a CLI `rembg --version` smoke
+test plus an HTTP API smoke test against the checked-in tiny ONNX model.
+Tagged releases are built by `.github/workflows/release.yml` with SHA-256
+checksums and an SPDX JSON SBOM. `cargo-deny` license-policy enforcement and
+signed build provenance are not configured yet and remain follow-ups.
